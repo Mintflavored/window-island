@@ -2,6 +2,7 @@
 name = "window-island"
 version = "0.1.0"
 edition = "2021"
+license = "MIT"
 autobins = false
 default-run = "window-island"
 
