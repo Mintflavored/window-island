@@ -32,6 +32,7 @@ use windows::{
 const NAME: &str = "Window Island";
 const PORTS: &str = "39080";
 const INFO_PORT: u16 = 39081;
+const BACKEND_VERSION: &str = "0.3.0";
 
 pub struct Receiver {
     child: Child,
@@ -57,7 +58,12 @@ impl Receiver {
         } else {
             NAME
         };
-        let backend = root.join("0.3.0").join("backend");
+        let backend = env::current_exe()
+            .ok()
+            .and_then(|path| path.parent().map(|directory| directory.join("AirPlay")))
+            .map(|path| path.join(BACKEND_VERSION).join("backend"))
+            .filter(|path| path.join("uxplay.exe").is_file())
+            .unwrap_or_else(|| root.join(BACKEND_VERSION).join("backend"));
         let executable = backend.join("uxplay.exe");
         if !executable.is_file() {
             return Err(io::Error::new(io::ErrorKind::NotFound, "uxplay.exe"));

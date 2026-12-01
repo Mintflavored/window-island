@@ -23,7 +23,7 @@ Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
 CloseApplications=yes
-CloseApplicationsFilter=window-island.exe
+CloseApplicationsFilter=window-island.exe,uxplay.exe
 RestartApplications=no
 VersionInfoCompany=Mintflavored
 VersionInfoDescription=Window Island Setup
@@ -45,6 +45,8 @@ Source: "{#RuntimeDir}\vcruntime140.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#RuntimeDir}\vcruntime140_1.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#AirPlayPayload}\*"; DestDir: "{app}\AirPlay"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "..\setup-airplay.ps1"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{group}\Window Island"; Filename: "{app}\window-island.exe"; WorkingDir: "{app}"

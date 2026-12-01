@@ -73,7 +73,8 @@ try {
     }
     [IO.File]::WriteAllText($notices, ($parts -join ($newline + $newline)))
 
-    & $CompilerPath "/DAppVersion=$version" "/DAppExecutable=$exe" "/DNotices=$notices" "/DRuntimeDir=$runtime" "/O$OutputDir" (Join-Path $PSScriptRoot 'window-island.iss')
+    $airplay = & (Join-Path $PSScriptRoot 'stage-airplay.ps1')
+    & $CompilerPath "/DAppVersion=$version" "/DAppExecutable=$exe" "/DNotices=$notices" "/DRuntimeDir=$runtime" "/DAirPlayPayload=$airplay" "/O$OutputDir" (Join-Path $PSScriptRoot 'window-island.iss')
     if ($LASTEXITCODE -ne 0) { throw "Inno Setup failed ($LASTEXITCODE)." }
 
     $setup = Join-Path $OutputDir "WindowIsland-Setup-$version-x64.exe"

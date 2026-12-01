@@ -10,7 +10,14 @@ if (-not [Environment]::Is64BitOperatingSystem -or $env:PROCESSOR_ARCHITECTURE -
     throw 'This AirPlay receiver build requires x64 Windows.'
 }
 $homeFolder = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'WindowIsland\AirPlay'
-$install = Join-Path $homeFolder '0.3.0'
+$appFolder = Split-Path -Parent $homeFolder
+$bundled = Join-Path $PSScriptRoot 'AirPlay\0.3.0'
+if (Test-Path -LiteralPath (Join-Path $bundled 'backend\uxplay.exe') -PathType Leaf) {
+    $install = $bundled
+    $appFolder = $PSScriptRoot
+} else {
+    $install = Join-Path $homeFolder '0.3.0'
+}
 $engine = Join-Path $install 'backend\uxplay.exe'
 if (-not $FirewallOnly -and -not (Test-Path -LiteralPath $engine)) {
     if (-not $Archive) {
@@ -110,7 +117,7 @@ foreach ($protocol in @('TCP', 'UDP')) {
         New-NetFirewallRule @rule -DisplayName "Window Island AirPlay ($protocol)" -EdgeTraversalPolicy Block | Out-Null
     }
 }
-$island = Join-Path (Split-Path -Parent $homeFolder) 'window-island.exe'
+$island = Join-Path $appFolder 'window-island.exe'
 if (Test-Path -LiteralPath $island -PathType Leaf) {
     $rule = @{
         Name = 'WindowIsland-AirPlay-Discovery'
@@ -130,6 +137,7 @@ if (Test-Path -LiteralPath $island -PathType Leaf) {
         New-NetFirewallRule @rule -DisplayName 'Window Island AirPlay discovery' -EdgeTraversalPolicy Block | Out-Null
     }
 }
+New-Item -ItemType Directory -Path $homeFolder -Force | Out-Null
 Set-Content -LiteralPath (Join-Path $homeFolder 'interface-ip.txt') -Value $LocalAddress.IPAddressToString -Encoding ascii
 Write-Output 'AirPlay firewall rules are scoped to the selected home subnet.'
 
