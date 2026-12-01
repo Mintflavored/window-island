@@ -1,0 +1,64 @@
+﻿#ifndef AppVersion
+  #error AppVersion must be passed by build-installer.ps1
+#endif
+
+[Setup]
+AppId=WindowIsland.Desktop.Install
+AppName=Window Island
+AppVersion={#AppVersion}
+AppPublisher=Mintflavored
+AppPublisherURL=https://github.com/Mintflavored/window-island
+AppSupportURL=https://github.com/Mintflavored/window-island/issues
+AppUpdatesURL=https://github.com/Mintflavored/window-island/releases/latest
+DefaultDirName={localappdata}\WindowIsland
+DefaultGroupName=Window Island
+DisableProgramGroupPage=yes
+PrivilegesRequired=lowest
+ArchitecturesAllowed=x64compatible
+ArchitecturesInstallIn64BitMode=x64compatible
+MinVersion=10.0.22000
+UninstallDisplayIcon={app}\window-island.exe
+OutputBaseFilename=WindowIsland-Setup-{#AppVersion}-x64
+Compression=lzma2
+SolidCompression=yes
+WizardStyle=modern
+CloseApplications=yes
+CloseApplicationsFilter=window-island.exe
+RestartApplications=no
+VersionInfoCompany=Mintflavored
+VersionInfoDescription=Window Island Setup
+VersionInfoProductName=Window Island
+VersionInfoVersion={#AppVersion}
+
+[Languages]
+Name: "english"; MessagesFile: "compiler:Default.isl"
+Name: "russian"; MessagesFile: "compiler:Languages\Russian.isl"
+
+[Tasks]
+Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
+
+[Files]
+Source: "{#AppExecutable}"; DestDir: "{app}"; DestName: "window-island.exe"; Flags: ignoreversion
+Source: "{#Notices}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#RuntimeDir}\msvcp140.dll"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#RuntimeDir}\vcruntime140.dll"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#RuntimeDir}\vcruntime140_1.dll"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
+
+[Icons]
+Name: "{group}\Window Island"; Filename: "{app}\window-island.exe"; WorkingDir: "{app}"
+Name: "{autodesktop}\Window Island"; Filename: "{app}\window-island.exe"; Tasks: desktopicon
+
+[Run]
+Filename: "{app}\window-island.exe"; Description: "{cm:LaunchProgram,Window Island}"; WorkingDir: "{app}"; Flags: postinstall nowait skipifsilent
+
+[Code]
+procedure CurUninstallStepChanged(Step: TUninstallStep);
+var
+  Startup: String;
+begin
+  if (Step = usPostUninstall) and
+     RegQueryStringValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'Window Island', Startup) and
+     (CompareText(Startup, '"' + ExpandConstant('{app}\window-island.exe') + '"') = 0) then
+    RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'Window Island');
+end;

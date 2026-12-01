@@ -1,0 +1,15 @@
+/target
+/target-*
+
+/benchmark-results
+
+/packaging/artifacts
+
+/.playwright-mcp/
+/Window Island.lnk
+*.log
+.env
+.env.*
+*.pem
+*.pfx
+*.cer
