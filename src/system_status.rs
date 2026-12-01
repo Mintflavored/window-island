@@ -542,3 +542,20 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+pub(crate) fn benchmark_read(mut measure: impl FnMut(&mut dyn FnMut())) {
+    let _com = wmi::COMLibrary::without_security().unwrap();
+    let wmi = wmi::WMIConnection::with_namespace_path("ROOT\\WMI", _com).ok();
+    measure(&mut || {
+        let mut status = Status {
+            volume: read_volume(),
+            brightness: read_brightness(wmi.as_ref()),
+            sessions: read_sessions(),
+            ..Status::default()
+        };
+        refresh_devices(&mut status);
+        refresh_privacy(&mut status);
+        std::hint::black_box(status);
+    });
+}

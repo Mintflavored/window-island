@@ -1,4 +1,4 @@
-param([switch]$SelfTest, [switch]$ReturnImage)
+param([switch]$SelfTest, [switch]$ReturnImage, [switch]$IncludeBounds, [switch]$BoundsOnly, [switch]$PickMonitor)
 $ErrorActionPreference = 'Stop'
 try {
     Add-Type -AssemblyName System.Windows.Forms
@@ -62,11 +62,21 @@ public sealed class IslandSelectionForm : Form {
     $form.ShowInTaskbar = $false
     $form.KeyPreview = $true
     $form.Cursor = [System.Windows.Forms.Cursors]::Cross
-    $state = @{ Start = $null; Current = $null; Selection = $null }
+    $state = @{ Start = $null; Current = $null; Selection = $null; Monitor = $null }
     $form.Add_MouseDown({ param($sender, $e)
         if ($e.Button -eq [System.Windows.Forms.MouseButtons]::Left) { $state.Start = $e.Location; $state.Current = $e.Location }
     })
     $form.Add_MouseMove({ param($sender, $e)
+        if ($PickMonitor) {
+            $point = [Drawing.Point]::new($bounds.Left + $e.X, $bounds.Top + $e.Y)
+            $monitor = [Windows.Forms.Screen]::FromPoint($point).Bounds
+            $monitor.Offset(-$bounds.Left, -$bounds.Top)
+            if ($state.Monitor -ne $monitor) {
+                $state.Monitor = $monitor
+                $sender.Invalidate()
+            }
+            return
+        }
         if ($null -ne $state.Start -and $state.Current -ne $e.Location) {
             $dirty = [IslandSelectionForm]::DirtyBounds($state.Start, $state.Current, $e.Location, $sender.ClientSize)
             $state.Current = $e.Location
@@ -74,6 +84,13 @@ public sealed class IslandSelectionForm : Form {
         }
     })
     $form.Add_Paint({ param($sender, $e)
+        if ($PickMonitor -and $null -ne $state.Monitor) {
+            $monitor = $state.Monitor
+            $monitor.Inflate(-3, -3)
+            $pen = [Drawing.Pen]::new([Drawing.Color]::White, 3)
+            try { $e.Graphics.DrawRectangle($pen, $monitor) } finally { $pen.Dispose() }
+            return
+        }
         if ($null -ne $state.Start -and $null -ne $state.Current) {
             $x = [Math]::Min($state.Start.X, $state.Current.X)
             $y = [Math]::Min($state.Start.Y, $state.Current.Y)
@@ -85,6 +102,12 @@ public sealed class IslandSelectionForm : Form {
     })
     $form.Add_MouseUp({ param($sender, $e)
         if ($null -ne $state.Start -and $e.Button -eq [System.Windows.Forms.MouseButtons]::Left) {
+            if ($PickMonitor) {
+                $point = [Drawing.Point]::new($bounds.Left + $e.X, $bounds.Top + $e.Y)
+                $state.Selection = [Windows.Forms.Screen]::FromPoint($point).Bounds
+                $sender.Close()
+                return
+            }
             $x = [Math]::Min($state.Start.X, $e.X); $y = [Math]::Min($state.Start.Y, $e.Y)
             $w = [Math]::Abs($state.Start.X - $e.X); $h = [Math]::Abs($state.Start.Y - $e.Y)
             if ($w -ge 3 -and $h -ge 3) { $state.Selection = New-Object System.Drawing.Rectangle ($bounds.Left + $x), ($bounds.Top + $y), $w, $h }
@@ -94,7 +117,11 @@ public sealed class IslandSelectionForm : Form {
     $form.Add_KeyDown({ param($sender, $e) if ($e.KeyCode -eq [System.Windows.Forms.Keys]::Escape) { $sender.Close() } })
     if ($SelfTest) {
         $form.SimulateSelectionForTest()
-        if ($state.Start.X -ne 40 -or $state.Start.Y -ne 50 -or $state.Current.X -ne 170 -or $state.Current.Y -ne 140) { throw 'Selection mouse handlers failed' }
+        if ($PickMonitor) {
+            if ($null -eq $state.Monitor -or $state.Monitor.Width -lt 3) { throw 'Monitor hover failed' }
+        } elseif ($state.Start.X -ne 40 -or $state.Start.Y -ne 50 -or $state.Current.X -ne 170 -or $state.Current.Y -ne 140) {
+            throw 'Selection mouse handlers failed'
+        }
         $form.Dispose()
         Write-Output 'selection_mouse_handlers=ok'
         exit 0
@@ -102,8 +129,17 @@ public sealed class IslandSelectionForm : Form {
     [System.Windows.Forms.Application]::Run($form)
     $form.Dispose()
     if ($null -eq $state.Selection) { exit 2 }
-    Start-Sleep -Milliseconds 120
     $rect = $state.Selection
+    if ($BoundsOnly) {
+        $output = [Console]::OpenStandardOutput()
+        foreach ($value in @($rect.X, $rect.Y, $rect.Width, $rect.Height)) {
+            $bytes = [BitConverter]::GetBytes([int]$value)
+            $output.Write($bytes, 0, $bytes.Length)
+        }
+        $output.Flush()
+        exit 0
+    }
+    Start-Sleep -Milliseconds 120
     if ([long]$rect.Width * [long]$rect.Height -gt 16000000) { exit 3 }
     $bitmap = New-Object System.Drawing.Bitmap $rect.Width, $rect.Height, ([System.Drawing.Imaging.PixelFormat]::Format32bppRgb)
     try {
@@ -115,6 +151,12 @@ public sealed class IslandSelectionForm : Form {
                 $bitmap.Save($png, [System.Drawing.Imaging.ImageFormat]::Png)
                 $png.Position = 0
                 $output = [Console]::OpenStandardOutput()
+                if ($IncludeBounds) {
+                    foreach ($value in @($rect.X, $rect.Y, $rect.Width, $rect.Height)) {
+                        $bytes = [BitConverter]::GetBytes([int]$value)
+                        $output.Write($bytes, 0, $bytes.Length)
+                    }
+                }
                 $png.CopyTo($output)
                 $output.Flush()
             } finally { $png.Dispose() }

@@ -1,3 +1,5 @@
+mod workloads;
+
 use super::*;
 use winit::platform::windows::EventLoopBuilderExtWindows;
 
@@ -25,7 +27,7 @@ extern "system" {
     fn K32GetProcessMemoryInfo(process: H, counters: *mut MemoryCounters, size: u32) -> i32;
 }
 
-fn sample(stage: &str, app: &App) {
+fn read_memory() -> MemoryCounters {
     let mut counters = MemoryCounters {
         size: std::mem::size_of::<MemoryCounters>() as u32,
         ..Default::default()
@@ -34,6 +36,11 @@ fn sample(stage: &str, app: &App) {
         unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.size) },
         0
     );
+    counters
+}
+
+fn sample(stage: &str, app: &App) {
+    let counters = read_memory();
     let gpu = app.gpu.as_ref().and_then(|gpu| gpu.memory_probe_cache());
     println!(
         "{}",

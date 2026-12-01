@@ -1,3 +1,6 @@
+#[path = "screen_ocr_live.rs"]
+mod live;
+
 use std::future::IntoFuture;
 
 use futures::executor::block_on;
@@ -44,19 +47,68 @@ impl LanguageChoice {
     }
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct TextLine {
+    pub text: String,
+    // Normalized to the original selection, even after scaling the bitmap for OCR.
+    pub bounds: [f32; 4],
+}
+
+fn plain_text(lines: &[TextLine]) -> String {
+    lines.iter().map(|line| line.text.as_str()).collect::<Vec<_>>().join("\r\n")
+}
+
 pub(super) fn recognize(image: &[u8], choice: LanguageChoice) -> Result<String, &'static str> {
-    let _com = wmi::COMLibrary::without_security()
-        .map_err(|_| "Не удалось запустить распознавание Windows")?;
-    let engines = recognizers(choice)?;
-    let text = recognize_with(&engines, image).map_err(|_| "Не удалось распознать текст")?;
-    if text.trim().is_empty() {
-        Err("Текст не найден")
-    } else {
-        Ok(text)
+    recognize_image(image, choice, false).map(|lines| plain_text(&lines))
+}
+
+pub(super) fn recognize_for_translation(image: &[u8]) -> Result<Vec<TextLine>, &'static str> {
+    recognize_image(image, LanguageChoice::Auto, true)
+}
+
+pub(super) struct LiveRecognizer {
+    engines: Vec<(LanguageChoice, OcrEngine)>,
+    limit: u32,
+    state: live::State,
+    _com: wmi::COMLibrary,
+}
+
+impl LiveRecognizer {
+    pub(super) fn new() -> Result<Self, &'static str> {
+        let com = wmi::COMLibrary::without_security()
+            .map_err(|_| "Не удалось запустить распознавание Windows")?;
+        Ok(Self {
+            engines: recognizers(LanguageChoice::Auto, true)?,
+            limit: OcrEngine::MaxImageDimension().map_err(|_| "Распознавание Windows недоступно")?,
+            state: live::State::new(),
+            _com: com,
+        })
+    }
+
+    pub(super) fn recognize(&mut self, png: &[u8]) -> Result<&[TextLine], &'static str> {
+        let decoder = open_decoder(png).map_err(|_| "Не удалось открыть кадр для OCR")?;
+        self.state.update(&decoder, &self.engines, self.limit)
+            .map_err(|_| "Не удалось распознать текст")
     }
 }
 
-fn recognizers(choice: LanguageChoice) -> Result<Vec<(LanguageChoice, OcrEngine)>, &'static str> {
+fn recognize_image(
+    image: &[u8], choice: LanguageChoice, include_other_languages: bool,
+) -> Result<Vec<TextLine>, &'static str> {
+    let _com = wmi::COMLibrary::without_security()
+        .map_err(|_| "Не удалось запустить распознавание Windows")?;
+    let engines = recognizers(choice, include_other_languages)?;
+    let lines = recognize_with(&engines, image).map_err(|_| "Не удалось распознать текст")?;
+    if lines.is_empty() {
+        Err("Текст не найден")
+    } else {
+        Ok(lines)
+    }
+}
+
+fn recognizers(
+    choice: LanguageChoice, include_other_languages: bool,
+) -> Result<Vec<(LanguageChoice, OcrEngine)>, &'static str> {
     let languages = OcrEngine::AvailableRecognizerLanguages()
         .map_err(|_| "Распознавание Windows недоступно")?;
     let create = |language| {
@@ -81,10 +133,20 @@ fn recognizers(choice: LanguageChoice) -> Result<Vec<(LanguageChoice, OcrEngine)
         return Ok(vec![(choice, engine(choice)?)]);
     }
 
-    let engines: Vec<_> = [LanguageChoice::Russian, LanguageChoice::English]
+    let mut engines: Vec<_> = [LanguageChoice::Russian, LanguageChoice::English]
         .into_iter()
         .filter_map(|language| engine(language).ok().map(|engine| (language, engine)))
         .collect();
+    if include_other_languages {
+        engines.extend((&languages).into_iter().filter_map(|language| {
+            let tag = language.LanguageTag().ok()?.to_string();
+            let primary = tag.split('-').next()?;
+            if primary.eq_ignore_ascii_case("ru") || primary.eq_ignore_ascii_case("en") {
+                return None;
+            }
+            create(language).ok().map(|engine| (LanguageChoice::Auto, engine))
+        }));
+    }
     if engines.is_empty() {
         Ok(vec![(LanguageChoice::Auto, engine(LanguageChoice::Auto)?)])
     } else {
@@ -106,10 +168,7 @@ fn installed_language(
     })
 }
 
-fn recognize_with(
-    engines: &[(LanguageChoice, OcrEngine)],
-    image: &[u8],
-) -> windows::core::Result<String> {
+fn open_decoder(image: &[u8]) -> windows::core::Result<BitmapDecoder> {
     let stream = InMemoryRandomAccessStream::new()?;
     let writer = DataWriter::CreateDataWriter(&stream)?;
     writer.WriteBytes(image)?;
@@ -117,7 +176,13 @@ fn recognize_with(
     writer.DetachStream()?;
     stream.Seek(0)?;
 
-    let decoder = block_on(BitmapDecoder::CreateAsync(&stream)?.into_future())?;
+    block_on(BitmapDecoder::CreateAsync(&stream)?.into_future())
+}
+
+fn recognize_with(
+    engines: &[(LanguageChoice, OcrEngine)], image: &[u8],
+) -> windows::core::Result<Vec<TextLine>> {
+    let decoder = open_decoder(image)?;
     let width = decoder.PixelWidth()?;
     let height = decoder.PixelHeight()?;
     let limit = OcrEngine::MaxImageDimension()?;
@@ -137,13 +202,18 @@ fn recognize_with(
         )?
     };
     let bitmap = block_on(operation.into_future())?;
-    let text = best_result(engines, &bitmap)?;
-    if !text.trim().is_empty() {
-        return Ok(text);
+    let lines = best_result(engines, &bitmap)?;
+    if !lines.is_empty() {
+        return Ok(lines);
     }
     drop(bitmap);
+    recognize_contrast(engines, &decoder, limit)
+}
 
-    let size = fit_size(width, height, limit, 3);
+fn recognize_contrast(
+    engines: &[(LanguageChoice, OcrEngine)], decoder: &BitmapDecoder, limit: u32,
+) -> windows::core::Result<Vec<TextLine>> {
+    let size = fit_size(decoder.PixelWidth()?, decoder.PixelHeight()?, limit, 3);
     let operation = decoder.GetPixelDataTransformedAsync(
         BitmapPixelFormat::Bgra8,
         BitmapAlphaMode::Premultiplied,
@@ -153,38 +223,41 @@ fn recognize_with(
     )?;
     let mut pixels = block_on(operation.into_future())?.DetachPixelData()?;
     boost_contrast(&mut pixels);
+    best_result(engines, &software_bitmap(size, &pixels)?)
+}
+
+fn software_bitmap(size: (u32, u32), pixels: &[u8]) -> windows::core::Result<SoftwareBitmap> {
     let writer = DataWriter::new()?;
-    writer.WriteBytes(&pixels)?;
+    writer.WriteBytes(pixels)?;
     let buffer = writer.DetachBuffer()?;
-    let bitmap = SoftwareBitmap::CreateCopyWithAlphaFromBuffer(
+    SoftwareBitmap::CreateCopyWithAlphaFromBuffer(
         &buffer,
         BitmapPixelFormat::Bgra8,
         size.0 as i32,
         size.1 as i32,
         BitmapAlphaMode::Premultiplied,
-    )?;
-    best_result(engines, &bitmap)
+    )
 }
 
 fn best_result(
     engines: &[(LanguageChoice, OcrEngine)],
     bitmap: &SoftwareBitmap,
-) -> windows::core::Result<String> {
+) -> windows::core::Result<Vec<TextLine>> {
     let mut best = None;
     let mut last_error = None;
     for (language, engine) in engines {
         match recognize_bitmap(engine, bitmap) {
-            Ok(text) => {
-                let score = reading_score(&text, *language);
+            Ok(lines) => {
+                let score = reading_score(&plain_text(&lines), *language);
                 if best.as_ref().is_none_or(|(previous, _)| score > *previous) {
-                    best = Some((score, text));
+                    best = Some((score, lines));
                 }
             }
             Err(error) => last_error = Some(error),
         }
     }
     match best {
-        Some((_, text)) => Ok(text),
+        Some((_, lines)) => Ok(lines),
         None => Err(last_error.unwrap_or_else(windows::core::Error::empty)),
     }
 }
@@ -238,14 +311,31 @@ fn reading_score(text: &str, language: LanguageChoice) -> i64 {
     score
 }
 
-fn recognize_bitmap(engine: &OcrEngine, bitmap: &SoftwareBitmap) -> windows::core::Result<String> {
+fn recognize_bitmap(
+    engine: &OcrEngine, bitmap: &SoftwareBitmap,
+) -> windows::core::Result<Vec<TextLine>> {
+    let width = bitmap.PixelWidth()? as f32;
+    let height = bitmap.PixelHeight()? as f32;
     let result = block_on(engine.RecognizeAsync(bitmap)?.into_future())?;
-    let lines = result
-        .Lines()?
-        .into_iter()
-        .map(|line| line.Text().map(|text| text.to_string()))
-        .collect::<windows::core::Result<Vec<_>>>()?;
-    Ok(lines.join("\r\n"))
+    let mut lines = Vec::new();
+    for line in result.Lines()? {
+        let text = line.Text()?.to_string();
+        if text.trim().is_empty() {
+            continue;
+        }
+        let mut bounds = [1.0_f32, 1.0, 0.0, 0.0];
+        for word in line.Words()? {
+            let rect = word.BoundingRect()?;
+            bounds[0] = bounds[0].min(rect.X / width);
+            bounds[1] = bounds[1].min(rect.Y / height);
+            bounds[2] = bounds[2].max((rect.X + rect.Width) / width);
+            bounds[3] = bounds[3].max((rect.Y + rect.Height) / height);
+        }
+        if bounds[0] < bounds[2] && bounds[1] < bounds[3] {
+            lines.push(TextLine { text, bounds: bounds.map(|value| value.clamp(0.0, 1.0)) });
+        }
+    }
+    Ok(lines)
 }
 
 fn fit_size(width: u32, height: u32, limit: u32, magnification: u32) -> (u32, u32) {
@@ -359,5 +449,10 @@ mod tests {
         let result = recognize(png.as_bytes(), LanguageChoice::Auto).unwrap();
         let (first, second) = result.split_once("\r\n").unwrap();
         assert!(first.contains("123") && second.contains("456"), "{result}");
+        let lines = recognize_for_translation(png.as_bytes()).unwrap();
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].text.contains("123") && lines[1].text.contains("456"));
+        assert!(lines[0].bounds[3] < lines[1].bounds[1]);
+        assert!(lines.iter().all(|line| line.bounds[0] > 0.0 && line.bounds[2] < 1.0));
     }
 }

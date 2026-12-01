@@ -354,3 +354,11 @@ pub fn open_file(path: &std::path::Path) -> bool {
         h.push(" ".into()); assert_eq!(h.entries[0], "10");
     }
 }
+
+#[cfg(test)]
+pub(crate) fn benchmark_file_icons(paths: &[PathBuf]) {
+    for path in paths {
+        std::hint::black_box(load_file_icon(path));
+    }
+    std::hint::black_box(file_payload(paths));
+}

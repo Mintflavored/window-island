@@ -554,3 +554,22 @@ mod tests {
         assert!(!is_partial(Path::new("test.zip")));
     }
 }
+
+#[cfg(test)]
+pub(crate) fn benchmark_snapshot(
+    directory: &Path, phone: bool, mut measure: impl FnMut(&mut dyn FnMut()),
+) {
+    let kind = if phone { Folder::PhoneInbox } else { Folder::Downloads };
+    let mut previous = snapshot(directory).unwrap();
+    let mut tracked = HashMap::new();
+    let mut pending = HashMap::new();
+    measure(&mut || {
+        let current = snapshot(directory).unwrap();
+        let now = Instant::now();
+        if !phone {
+            std::hint::black_box(update_transfers(&previous, &current, &mut tracked, now));
+        }
+        update_pending(&previous, &current, &mut pending, now, kind);
+        previous = current;
+    });
+}

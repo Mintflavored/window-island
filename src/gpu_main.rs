@@ -19,6 +19,7 @@ mod quick_access;
 mod raster_renderer;
 mod screen_ocr;
 mod screen_search;
+mod screen_translation;
 mod shelf;
 mod spotify;
 mod system_status;
@@ -397,7 +398,7 @@ fn current_clock_text() -> String {
     }
 }
 const W: i32 = 480;
-const HT: i32 = 800;
+const HT: i32 = 840;
 const PAGE_SIZE: usize = 4;
 #[derive(Clone, PartialEq)]
 enum Drag {
@@ -538,6 +539,7 @@ enum Icon {
     Settings,
     Search,
     ScreenText,
+    ScreenTranslate,
     ScreenMirror,
     AudioDevices,
     Notifications,
@@ -806,8 +808,11 @@ fn shortcut_overflow_offset(layout: &[(quick_access::Shortcut, Rect)]) -> f32 {
         .map(|(_, rect)| rect.top - PANEL_TOP + SHORTCUT_ROW_STEP)
         .fold(0.0, f32::max)
 }
+const UTILITY_COLUMNS: usize =
+    ((RIGHT - LEFT + CONTROL_GAP) / (BUTTON_SIZE + CONTROL_GAP)) as usize;
+
 fn utility_positions(
-    visible: [bool; 9],
+    visible: [bool; 10],
     overflow_offset: f32,
 ) -> Vec<(quick_access::Shortcut, Rect)> {
     use quick_access::Shortcut;
@@ -822,16 +827,18 @@ fn utility_positions(
         Shortcut::Clipboard,
         Shortcut::Files,
         Shortcut::ScreenText,
+        Shortcut::ScreenTranslate,
     ]
     .into_iter()
     .zip(visible)
     {
         if show {
+            let index = result.len();
             result.push((
                 shortcut,
                 button_rect(
-                    LEFT + result.len() as f32 * 40.0,
-                    PANEL_TOP + overflow_offset,
+                    LEFT + (index % UTILITY_COLUMNS) as f32 * (BUTTON_SIZE + CONTROL_GAP),
+                    PANEL_TOP + overflow_offset + (index / UTILITY_COLUMNS) as f32 * SHORTCUT_ROW_STEP,
                 ),
             ));
         }
@@ -862,6 +869,7 @@ fn shortcut_icon(shortcut: quick_access::Shortcut) -> Icon {
         quick_access::Shortcut::Spotify => Icon::Spotify,
         quick_access::Shortcut::Search => Icon::Search,
         quick_access::Shortcut::ScreenText => Icon::ScreenText,
+        quick_access::Shortcut::ScreenTranslate => Icon::ScreenTranslate,
         quick_access::Shortcut::AudioDevices => Icon::AudioDevices,
         quick_access::Shortcut::Timer => Icon::Timer,
         quick_access::Shortcut::Notifications => Icon::Notifications,
@@ -943,6 +951,7 @@ fn quick_height(view: quick_access::Shortcut, sessions: usize) -> f32 {
             list_panel_height(quick_mixer_footer(sessions), sessions > PAGE_SIZE)
         }
         quick_access::Shortcut::Timer => timer_value_rect().bottom + PANEL_BOTTOM_PAD,
+        quick_access::Shortcut::ScreenTranslate => translation_buttons()[0].1.bottom + PANEL_BOTTOM_PAD,
         quick_access::Shortcut::Codex | quick_access::Shortcut::Claude => {
             assistant_row(1).bottom + PANEL_BOTTOM_PAD
         }
@@ -950,6 +959,21 @@ fn quick_height(view: quick_access::Shortcut, sessions: usize) -> f32 {
         _ => 174.0,
     }
 }
+fn translation_buttons() -> [(screen_search::TranslationMode, Rect, &'static str); 3] {
+    use screen_search::TranslationMode;
+    let width = (RIGHT - LEFT - 2.0 * CONTROL_GAP) / 3.0;
+    let choices = [
+        (TranslationMode::Once, "Один раз"),
+        (TranslationMode::Area, "Живая область"),
+        (TranslationMode::Monitor, "Живой монитор"),
+    ];
+    std::array::from_fn(|index| {
+        let (mode, label) = choices[index];
+        let left = LEFT + index as f32 * (width + CONTROL_GAP);
+        (mode, Rect::from_xywh(left, PANEL_TOP + 25.0, width, BUTTON_SIZE), label)
+    })
+}
+
 fn slider_panel_top() -> f32 {
     PANEL_TOP + 28.0
 }
@@ -1857,6 +1881,14 @@ fn draw_button_icon(canvas: &skia_safe::Canvas, rect: Rect, icon: Icon, alpha: u
             stroke(&[(3.5, 7.0), (7.0, 7.0), (7.0, 3.5)]);
             stroke(&[(-3.5, -2.5), (3.5, -2.5)]);
             stroke(&[(-3.5, 2.5), (1.5, 2.5)]);
+        }
+        Icon::ScreenTranslate => {
+            stroke(&[(-8.0, -3.0), (0.0, -3.0)]);
+            stroke(&[(-4.0, -6.5), (-4.0, -3.0)]);
+            stroke(&[(-6.5, -3.0), (-4.5, 0.5), (-1.0, 3.0)]);
+            stroke(&[(-1.5, -3.0), (-3.5, 0.0), (-7.5, 3.5)]);
+            stroke(&[(0.0, 6.5), (4.0, -1.0), (8.0, 6.5)]);
+            stroke(&[(1.5, 4.0), (6.5, 4.0)]);
         }
         Icon::Search => {
             let mut ring = Paint::default();
@@ -3300,6 +3332,7 @@ impl App {
                 visible(Shortcut::Clipboard),
                 visible(Shortcut::Files),
                 visible(Shortcut::ScreenText),
+                visible(Shortcut::ScreenTranslate),
             ],
             shortcut_overflow_offset(&self.shortcut_layout()),
         )
@@ -3575,12 +3608,12 @@ impl App {
             self.downloads_view = false;
             self.mirror_view = false;
         }
+        use quick_access::Shortcut;
         match shortcut {
-            quick_access::Shortcut::Search | quick_access::Shortcut::ScreenText => {
-                let mode = if shortcut == quick_access::Shortcut::ScreenText {
-                    screen_search::Mode::Text(self.ocr_language)
-                } else {
-                    screen_search::Mode::Lens
+            Shortcut::Search | Shortcut::ScreenText => {
+                let mode = match shortcut {
+                    Shortcut::ScreenText => screen_search::Mode::Text(self.ocr_language),
+                    _ => screen_search::Mode::Lens,
                 };
                 screen_search::start(
                     mode,
@@ -3588,6 +3621,13 @@ impl App {
                     self.search_tx.clone(),
                     self.search_busy.clone(),
                 );
+            }
+            Shortcut::ScreenTranslate => {
+                if screen_translation::live_active() {
+                    screen_translation::stop_live();
+                } else if !self.search_busy.load(Ordering::Acquire) {
+                    self.quick_view = Some(shortcut);
+                }
             }
             quick_access::Shortcut::Codex => {
                 if self.codex_pending_question.is_some() {
@@ -3700,8 +3740,8 @@ impl App {
             } else {
                 0.0
             },
-            utility_offset: if self.quick_view.is_none() && !self.utility_layout().is_empty() {
-                SHORTCUT_ROW_STEP
+            utility_offset: if self.quick_view.is_none() {
+                self.utility_layout().len().div_ceil(UTILITY_COLUMNS) as f32 * SHORTCUT_ROW_STEP
             } else {
                 0.0
             },
@@ -4002,6 +4042,10 @@ impl App {
                 screen_search::Event::Status(message) => message,
                 screen_search::Event::CopyText(text) => {
                     if copy_link(self.hwnd, &text) { "Текст скопирован" } else { "Буфер занят" }.into()
+                }
+                screen_search::Event::ClearStatus => {
+                    self.search_status = None;
+                    continue;
                 }
             };
             self.search_status = Some((status, now));
@@ -5650,6 +5694,16 @@ impl App {
                     keycap(canvas, tab, icons.1, alpha, self.hover_regions.hit(tab), &mut self.buttons);
                 }
                 match view {
+                    Shortcut::ScreenTranslate => {
+                        for (_, rect, name) in translation_buttons() {
+                            begin_button(canvas, rect, alpha, self.hover_regions.hit(rect),
+                                false, &mut self.buttons);
+                            let width = text_fallback::width(&label, name);
+                            draw_label(canvas, &label, name, rect.center_x() - width / 2.0,
+                                rect.center_y() + 4.0, Color::from_argb(alpha, 235, 238, 245));
+                            canvas.restore();
+                        }
+                    }
                     Shortcut::Files if self.mirror_view => {
                         if let Some(receiver) = &self.airplay {
                             draw_label(canvas, &body, "Повтор экрана → Window Island",
@@ -6501,7 +6555,13 @@ impl App {
                     keycap(
                         canvas,
                         rect,
-                        shortcut_icon(shortcut),
+                        if shortcut == quick_access::Shortcut::ScreenTranslate
+                            && screen_translation::live_active()
+                        {
+                            Icon::Close
+                        } else {
+                            shortcut_icon(shortcut)
+                        },
                         alpha,
                         self.hover_regions.hit(rect),
                         &mut self.buttons,
@@ -7499,6 +7559,19 @@ impl ApplicationHandler for App {
                     } else if let Some(view) = self.quick_view {
                         use quick_access::Shortcut;
                         match view {
+                            Shortcut::ScreenTranslate => {
+                                if let Some((mode, _, _)) = translation_buttons().into_iter()
+                                    .find(|&(_, rect, _)| contains(rect, self.cursor))
+                                {
+                                    self.expanded = false;
+                                    screen_search::start(
+                                        screen_search::Mode::Translate(mode),
+                                        self.search_proxy.clone(),
+                                        self.search_tx.clone(),
+                                        self.search_busy.clone(),
+                                    );
+                                }
+                            }
                             Shortcut::Files if self.mirror_view => {
                                 if contains(screen_mirror_button(), self.cursor) {
                                     self.mirror_view = false;
@@ -9411,16 +9484,16 @@ mod layout_tests {
                     || rect.left >= center + message_width / 2.0
             );
         }
-        for mask in 0u16..512 {
+        for mask in 0u16..1024 {
             let visible = std::array::from_fn(|i| (mask & (1 << i)) != 0);
             for overflow in [0.0, 44.0, 88.0] {
                 let utility = utility_positions(visible, overflow);
                 assert_eq!(utility.len(), mask.count_ones() as usize);
                 for (index, (_, rect)) in utility.iter().enumerate() {
-                    assert_eq!(rect.top, PANEL_TOP + overflow);
-                    assert_eq!(rect.left, LEFT + index as f32 * 40.0);
+                    assert_eq!(rect.top, PANEL_TOP + overflow + (index / UTILITY_COLUMNS) as f32 * SHORTCUT_ROW_STEP);
+                    assert_eq!(rect.left, LEFT + (index % UTILITY_COLUMNS) as f32 * (BUTTON_SIZE + CONTROL_GAP));
                     assert!(rect.right <= RIGHT);
-                    if index > 0 {
+                    if index % UTILITY_COLUMNS > 0 {
                         assert_eq!(rect.left - utility[index - 1].1.right, 8.0);
                     }
                 }

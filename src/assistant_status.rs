@@ -21,6 +21,11 @@ pub struct Task {
     pub workspace: String,
     age: Duration,
 }
+#[cfg(test)]
+pub(crate) fn benchmark_task(claude: bool, state: State) -> Task {
+    Task { claude, state, workspace: "Window Island".into(), age: Duration::ZERO }
+}
+
 fn status_dir() -> Option<PathBuf> {
     Some(PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("WindowIsland").join("AssistantStatus"))
 }

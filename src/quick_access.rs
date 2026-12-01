@@ -18,9 +18,10 @@ pub enum Shortcut {
     Clipboard,
     Files,
     ScreenText,
+    ScreenTranslate,
 }
 impl Shortcut {
-    pub const ALL: [Self; 16] = [
+    pub const ALL: [Self; 17] = [
         Self::Search,
         Self::AudioDevices,
         Self::Timer,
@@ -37,6 +38,7 @@ impl Shortcut {
         Self::Lyrics,
         Self::Spotify,
         Self::ScreenText,
+        Self::ScreenTranslate,
     ];
     pub fn mask(self) -> u32 {
         1 << self as u32
@@ -59,12 +61,18 @@ impl Shortcut {
             Self::Clipboard => "Буфер",
             Self::Files => "Файлы",
             Self::ScreenText => "Текст с экрана",
+            Self::ScreenTranslate => "Перевод с фото",
         }
     }
 }
 #[derive(Clone, Copy, Debug)]
 pub struct Shortcuts(u32, u32);
 impl Shortcuts {
+    #[cfg(test)]
+    pub(crate) fn benchmark(mask: u32) -> Self {
+        Self(mask, 0)
+    }
+
     pub fn load() -> Self {
         let key = RegKey::predef(HKEY_CURRENT_USER)
             .open_subkey(r"Software\WindowIsland")

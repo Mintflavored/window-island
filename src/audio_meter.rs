@@ -50,6 +50,22 @@ pub struct Meter {
     bands: Arc<[AtomicU32; BANDS]>,
 }
 impl Meter {
+    #[cfg(test)]
+    pub(crate) fn benchmark() -> Self {
+        Self {
+            enabled: Arc::new(AtomicBool::new(false)),
+            alive: Arc::new(AtomicBool::new(true)),
+            bands: Arc::new(std::array::from_fn(|_| AtomicU32::new(0.0f32.to_bits()))),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn benchmark_levels(&self, levels: [f32; BANDS]) {
+        for (band, level) in self.bands.iter().zip(levels) {
+            band.store(level.to_bits(), Ordering::Relaxed);
+        }
+    }
+
     pub fn start() -> Self {
         let enabled = Arc::new(AtomicBool::new(false));
         let alive = Arc::new(AtomicBool::new(true));
@@ -132,27 +148,7 @@ fn capture(
             }
         }
         if samples.len() == FFT_SIZE {
-            for (i, sample) in samples.iter().enumerate() {
-                let window = 0.5
-                    - 0.5 * (2.0 * std::f32::consts::PI * i as f32 / (FFT_SIZE - 1) as f32).cos();
-                data[i] = Complex::new(*sample * window, 0.0);
-            }
-            transform.process(&mut data);
-            for band in 0..BANDS {
-                let low =
-                    ((EDGES[band] * FFT_SIZE as f32 / SAMPLE_RATE as f32).floor() as usize).max(1);
-                let high = ((EDGES[band + 1] * FFT_SIZE as f32 / SAMPLE_RATE as f32).ceil()
-                    as usize)
-                    .min(FFT_SIZE / 2);
-                let energy = data[low..high.max(low + 1)]
-                    .iter()
-                    .map(|z| z.norm_sqr())
-                    .sum::<f32>()
-                    .sqrt()
-                    / (FFT_SIZE as f32 * 0.25);
-                let value = (energy * 4.0).clamp(0.0, 1.0).sqrt();
-                levels[band].store(value.to_bits(), Ordering::Relaxed);
-            }
+            analyze(&samples, transform.as_ref(), &mut data, levels);
         }
         // Stop displaying the previous spectrum when the output falls silent.
         if event.wait_for_event(100).is_err() {
@@ -163,6 +159,43 @@ fn capture(
     let _ = client.stop_stream();
     Ok(())
 }
+
+fn analyze(
+    samples: &VecDeque<f32>, transform: &dyn rustfft::Fft<f32>,
+    data: &mut [Complex<f32>], levels: &[AtomicU32; BANDS],
+) {
+    for (i, sample) in samples.iter().enumerate() {
+        let window = 0.5
+            - 0.5 * (2.0 * std::f32::consts::PI * i as f32 / (FFT_SIZE - 1) as f32).cos();
+        data[i] = Complex::new(*sample * window, 0.0);
+    }
+    transform.process(data);
+    for band in 0..BANDS {
+        let low =
+            ((EDGES[band] * FFT_SIZE as f32 / SAMPLE_RATE as f32).floor() as usize).max(1);
+        let high = ((EDGES[band + 1] * FFT_SIZE as f32 / SAMPLE_RATE as f32).ceil()
+            as usize)
+            .min(FFT_SIZE / 2);
+        let energy = data[low..high.max(low + 1)]
+            .iter()
+            .map(|z| z.norm_sqr())
+            .sum::<f32>()
+            .sqrt()
+            / (FFT_SIZE as f32 * 0.25);
+        let value = (energy * 4.0).clamp(0.0, 1.0).sqrt();
+        levels[band].store(value.to_bits(), Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn benchmark_fft(mut measure: impl FnMut(&mut dyn FnMut())) {
+    let samples = (0..FFT_SIZE).map(|i| (i as f32 * 0.045).sin()).collect();
+    let transform = FftPlanner::<f32>::new().plan_fft_forward(FFT_SIZE);
+    let mut data = vec![Complex::new(0.0, 0.0); FFT_SIZE];
+    let levels = std::array::from_fn(|_| AtomicU32::new(0));
+    measure(&mut || analyze(&samples, transform.as_ref(), &mut data, &levels));
+}
+
 
 #[cfg(test)]
 mod tests {

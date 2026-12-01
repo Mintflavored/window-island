@@ -15,17 +15,28 @@ use std::{
     time::{Duration, Instant},
 };
 use winit::event_loop::EventLoopProxy;
+
+use crate::{screen_ocr::{self, LanguageChoice}, screen_translation};
 type H = *mut c_void;
 
 #[derive(Clone, Copy)]
 pub enum Mode {
     Lens,
-    Text(crate::screen_ocr::LanguageChoice),
+    Text(LanguageChoice),
+    Translate(TranslationMode),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum TranslationMode {
+    Once,
+    Area,
+    Monitor,
 }
 
 pub enum Event {
     Status(String),
     CopyText(String),
+    ClearStatus,
 }
 
 impl From<&str> for Event {
@@ -131,31 +142,47 @@ fn clipboard_image() -> Option<Vec<u8>> {
             .map(|data| data.as_bytes().to_vec())
     }
 }
+pub(super) fn powershell_script(script: &str) -> Option<Command> {
+    let script = script.trim_start_matches('\u{feff}');
+    let root = std::env::var_os("SystemRoot")?;
+    let mut command = Command::new(
+        std::path::PathBuf::from(root).join("System32/WindowsPowerShell/v1.0/powershell.exe"),
+    );
+    command.args(["-NoLogo", "-NoProfile", "-NonInteractive", "-STA"])
+        .creation_flags(0x0800_0000);
+    if script.encode_utf16().count() > 11_000 {
+        // Keep the command line below the Windows limit for larger embedded scripts.
+        let encoded = STANDARD.encode(script);
+        let launcher = format!(
+            "& ([ScriptBlock]::Create([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{encoded}'))))"
+        );
+        command.args(["-Command", &launcher]);
+    } else {
+        let bytes: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        command.args(["-EncodedCommand", &STANDARD.encode(bytes)]);
+    }
+    Some(command)
+}
+
 fn launch_selection(mode: Mode) -> Result<Child, &'static str> {
     let script = include_str!("../assets/screen_selection.ps1").trim_start_matches('\u{feff}');
     let script = match mode {
         Mode::Lens => std::borrow::Cow::Borrowed(script),
         Mode::Text(_) => std::borrow::Cow::Owned(format!("& {{\n{script}\n}} -ReturnImage")),
+        Mode::Translate(mode) => {
+            let args = match mode {
+                TranslationMode::Once => "-ReturnImage -IncludeBounds",
+                TranslationMode::Area => "-BoundsOnly",
+                TranslationMode::Monitor => "-BoundsOnly -PickMonitor",
+            };
+            std::borrow::Cow::Owned(format!("& {{\n{script}\n}} {args}"))
+        }
     };
-    let bytes: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
-    let encoded = STANDARD.encode(bytes);
-    let root = std::env::var_os("SystemRoot").ok_or("Не удалось открыть выделение экрана")?;
-    Command::new(
-        std::path::PathBuf::from(root).join("System32/WindowsPowerShell/v1.0/powershell.exe"),
-    )
-    .args([
-        "-NoLogo",
-        "-NoProfile",
-        "-NonInteractive",
-        "-STA",
-        "-EncodedCommand",
-        &encoded,
-    ])
-    .creation_flags(0x0800_0000)
+    powershell_script(&script).ok_or("Не удалось открыть выделение экрана")?
     .stdin(Stdio::null())
     .stdout(match mode {
         Mode::Lens => Stdio::null(),
-        Mode::Text(_) => Stdio::piped(),
+        Mode::Text(_) | Mode::Translate(_) => Stdio::piped(),
     })
     .stderr(Stdio::null())
     .spawn()
@@ -224,7 +251,11 @@ pub fn start(mode: Mode, proxy: EventLoopProxy<()>, tx: Sender<Event>, busy: Arc
             let _ = tx.send(message.into());
             let _ = proxy.send_event(());
         };
-        report("Выдели область · Esc — отмена");
+        report(if matches!(mode, Mode::Translate(TranslationMode::Monitor)) {
+            "Кликни по монитору · Esc — отмена"
+        } else {
+            "Выдели область · Esc — отмена"
+        });
         let mut selection = match launch_selection(mode) {
             Ok(child) => child,
             Err(error) => {
@@ -255,20 +286,29 @@ pub fn start(mode: Mode, proxy: EventLoopProxy<()>, tx: Sender<Event>, busy: Arc
                             }
                             None => report("Изображение не получено"),
                         },
-                        Mode::Text(language) => {
+                        Mode::Text(_) | Mode::Translate(_) => {
                             let image = output.and_then(|reader| reader.join().ok().flatten());
-                            if let Some(image) = image {
+                            let event = if let Some(image) = image {
                                 report("Распознаём текст…");
-                                match crate::screen_ocr::recognize(&image, language) {
-                                    Ok(text) => {
-                                        let _ = tx.send(Event::CopyText(text));
-                                        let _ = proxy.send_event(());
+                                match mode {
+                                    Mode::Text(language) => screen_ocr::recognize(&image, language)
+                                        .map(Event::CopyText)
+                                        .unwrap_or_else(Event::from),
+                                    Mode::Translate(mode) => {
+                                        let result = if mode == TranslationMode::Once {
+                                            screen_translation::show(&image, report)
+                                        } else {
+                                            screen_translation::show_live(&image, mode, report)
+                                        };
+                                        result.map(|()| Event::ClearStatus).unwrap_or_else(Event::from)
                                     }
-                                    Err(error) => report(error),
+                                    Mode::Lens => unreachable!(),
                                 }
                             } else {
-                                report("Изображение не получено");
-                            }
+                                "Изображение не получено".into()
+                            };
+                            let _ = tx.send(event);
+                            let _ = proxy.send_event(());
                         }
                     }
                     break;
@@ -323,4 +363,11 @@ mod tests {
         assert_eq!(&bmp[..2], b"BM");
         assert_eq!(read_u32(&bmp, 10), Some(54));
     }
+}
+
+#[cfg(test)]
+pub(crate) fn benchmark_image_upload(png: &[u8]) {
+    let image = skia_safe::Image::from_encoded(skia_safe::Data::new_copy(png)).unwrap();
+    let bytes = image.encode(None, skia_safe::EncodedImageFormat::PNG, None).unwrap();
+    std::hint::black_box(STANDARD.encode(bytes.as_bytes()));
 }

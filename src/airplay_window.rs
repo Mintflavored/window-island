@@ -59,6 +59,11 @@ pub(super) struct VideoWindow {
 }
 
 impl VideoWindow {
+    #[cfg(test)]
+    pub(super) fn benchmark(hwnd: HWND) -> Self {
+        Self { hwnd, pid: std::process::id() }
+    }
+
     fn exists(self) -> bool {
         let mut process = 0;
         unsafe {
