@@ -389,7 +389,7 @@ fn current_clock_text() -> String {
     let has_power = unsafe { GetSystemPowerStatus(&mut power) } != 0;
     if has_power && power.flags != 255 && power.flags & 128 == 0 && power.percent <= 100 {
         format!(
-            "{:02}:{:02}    ·    {}%",
+            "{:02}:{:02}  ·  {}%",
             time.hour, time.minute, power.percent
         )
     } else {
@@ -1169,7 +1169,13 @@ fn matching_spotify_track(track: Option<&media::Track>, state: &spotify::State) 
         _ => false,
     }
 }
+fn is_spotify_source(source: &str) -> bool {
+    source.to_ascii_lowercase().contains("spotify")
+}
 fn spotify_track_matches(track: &media::Track, title: &str, artists: &[String]) -> bool {
+    if !is_spotify_source(&track.source) {
+        return false;
+    }
     let displayed_artist = track.artist.to_lowercase();
     track.title.trim().eq_ignore_ascii_case(title.trim())
         && !displayed_artist.trim().is_empty()
@@ -1184,8 +1190,9 @@ fn spotify_lyrics_id<'a>(track: &media::Track, state: &'a spotify::State) -> Opt
         _ => None,
     }
 }
-fn spotify_lyrics_query(track: &media::Track) -> Option<lyrics::Query> {
-    if !track.source.to_ascii_lowercase().contains("spotify")
+fn media_lyrics_query(track: &media::Track) -> Option<lyrics::Query> {
+    let source = track.source.to_ascii_lowercase();
+    if !(is_spotify_source(&source) || source.contains("dotify"))
         || track.title.trim().is_empty()
         || track.artist.trim().is_empty()
         || track.end <= track.start
@@ -2264,14 +2271,25 @@ fn music_mode_layout(layout: CompactMediaLayout, amount: f32) -> CompactMediaLay
     }
 }
 
-fn make_room_for_focus(media: &mut CompactMediaLayout, clock_width: f32, right: f32, amount: f32) {
-    let end = right - 7.0 - FOCUS_HIT_WIDTH - FOCUS_GAP;
+const SPECTRUM_REVEAL_SHIFT: f32 = 5.0;
+const COMPACT_MEDIA_GAP: f32 = 8.0;
+
+fn fit_compact_media(
+    media: &mut CompactMediaLayout, title_width: f32, right: f32, focus_inline: f32,
+) {
+    let center = W as f32 / 2.0;
+    let half_cover = (34.0 + media.cover_extra) / 2.0;
+    media.cover_center_x = media.cover_center_x.min(
+        center - title_width / 2.0 - COMPACT_MEDIA_GAP - half_cover,
+    );
+
+    let start = center + title_width / 2.0 + COMPACT_MEDIA_GAP + SPECTRUM_REVEAL_SHIFT;
+    let end = right - COMPACT_MEDIA_GAP - (FOCUS_HIT_WIDTH + FOCUS_GAP) * focus_inline;
     let span = 8.0 * media.bar_gap + media.bar_width;
-    let after_clock = W as f32 / 2.0 + clock_width / 2.0 + 8.0;
-    let start = media.bar_start.min(end - span).max(after_clock);
-    let gap = ((end - start - media.bar_width) / 8.0).max(media.bar_width + 0.5);
-    media.bar_start += (start - media.bar_start) * amount;
-    media.bar_gap -= (media.bar_gap - gap).max(0.0) * amount;
+    let scale = ((end - start) / span).clamp(0.0, 1.0);
+    media.bar_gap *= scale;
+    media.bar_width *= scale;
+    media.bar_start = media.bar_start.min(end - span * scale).max(start);
 }
 
 fn draw_lyric(canvas: &skia_safe::Canvas, font: &Font, value: &str, width: f32, alpha: u8) {
@@ -3971,7 +3989,7 @@ impl App {
             if changed_track {
                 let identity = track
                     .as_ref()
-                    .filter(|track| track.source.to_ascii_lowercase().contains("spotify"))
+                    .filter(|track| is_spotify_source(&track.source))
                     .map(|track| (track.title.clone(), track.artist.clone()));
                 let _ = self
                     .spotify_tx
@@ -4316,7 +4334,7 @@ impl App {
             self.notification_transition.previous = None;
         }
         let query = if self.lyrics_enabled {
-            self.track.as_ref().and_then(spotify_lyrics_query)
+            self.track.as_ref().and_then(media_lyrics_query)
         } else {
             None
         };
@@ -4676,9 +4694,12 @@ impl App {
         let focus_edge = music_strength.max(notice_opacity);
         let focus_side = FOCUS_SIDE_WIDTH * focus_opacity * focus_edge;
         let right_file = if self.file_side > 0 { file_visibility } else { 0.0 };
+        let has_timer = timer_header.is_some();
+        let title = timer_header.unwrap_or_else(current_clock_text);
+        let (tw, _) = self.font.measure_str(&title, None);
         let focus_inline_media = focus_opacity * media_visibility * (1.0 - focus_edge);
         let inline_clearance = 16.0 * (1.0 - self.lyrics_visibility.value.clamp(0.0, 1.0))
-            * right_file * focus_inline_media;
+            * (right_file + f32::from(u8::from(title.ends_with('%')))) * focus_inline_media;
         let base_width = base_width + inline_clearance;
         let (base_width, left, file_width, width) =
             island_geometry(base_width, file_reveal, self.file_side, download_side + focus_side);
@@ -4733,19 +4754,15 @@ impl App {
         }
         paint.set_style(skia_safe::PaintStyle::Fill);
         paint.set_color(Color::WHITE);
-        let has_timer = timer_header.is_some();
-        let title = timer_header.unwrap_or_else(current_clock_text);
-        let (tw, _) = self.font.measure_str(&title, Some(&paint));
         let visual = media_visibility > 0.001 && !self.reduce;
         let compact_lyrics = self.lyrics_visibility.value.clamp(0.0, 1.0) * (1.0 - progress);
-        let mut compact_layout = music_mode_layout(
-            compact_media_layout(compact_lyrics, compact_base_width, tw), music_strength,
+        let mut compact_layout = compact_media_layout(compact_lyrics, compact_base_width, tw);
+        fit_compact_media(
+            &mut compact_layout, tw, main_left + base_width - 8.0 * right_file, focus_inline_media,
         );
+        let mut compact_layout = music_mode_layout(compact_layout, music_strength);
         compact_layout.cover_center_x += music_shift;
         compact_layout.bar_start += music_shift;
-        if focus_inline_media > 0.001 {
-            make_room_for_focus(&mut compact_layout, tw, main_left + base_width - 8.0 * right_file, focus_inline_media);
-        }
         let focus_bounds = compact_focus_bounds(left + width, focus_edge, tw, &compact_layout, media_visibility);
         let feedback_bounds = compact_feedback_bounds(
             base_width,
@@ -5002,7 +5019,8 @@ impl App {
                 ));
                 canvas.draw_round_rect(
                     Rect::from_xywh(
-                        x0 + index as f32 * compact_layout.bar_gap - 5.0 * (1.0 - reveal),
+                        x0 + index as f32 * compact_layout.bar_gap
+                            - SPECTRUM_REVEAL_SHIFT * (1.0 - reveal),
                         compact_layout.center_y - height / 2.0,
                         compact_layout.bar_width,
                         height,
@@ -9123,7 +9141,7 @@ mod layout_tests {
         assert!(!spotify_track_matches(&track, "song", &[]));
     }
     #[test]
-    fn lyrics_use_spotify_session_without_api_state() {
+    fn lyrics_use_spotify_and_dotify_sessions_without_api_state() {
         let mut track = media::Track {
             source: "Spotify.exe".into(),
             title: "Song".into(),
@@ -9136,7 +9154,7 @@ mod layout_tests {
             end: 180_000_0000,
             seekable: false,
         };
-        assert_eq!(spotify_lyrics_query(&track).unwrap().duration, 180);
+        assert_eq!(media_lyrics_query(&track).unwrap().duration, 180);
         assert!(spotify_lyrics_id(&track, &spotify::State::Disconnected).is_none());
         let id = "1VoTe7qVyqyMNLgZpQeugO";
         let state = spotify::State::Ready {
@@ -9147,11 +9165,46 @@ mod layout_tests {
         };
         assert_eq!(spotify_lyrics_id(&track, &state), Some(id));
         assert!(lyrics::spotify_track_id("spotify:track:../invalid").is_none());
+        track.source = "Dotify.exe".into();
+        assert_eq!(media_lyrics_query(&track).unwrap().duration, 180);
+        assert!(spotify_lyrics_id(&track, &state).is_none());
+        assert!(!spotify_track_matches(&track, "Song", &["Artist".into()]));
+        track.end = track.start;
+        assert!(media_lyrics_query(&track).is_none());
+        track.end = 180_000_0000;
+        track.source = "Spotify.exe".into();
         track.title = "Another song".into();
         assert!(spotify_lyrics_id(&track, &state).is_none());
         track.source = "other-player".into();
-        assert!(spotify_lyrics_query(&track).is_none());
+        assert!(media_lyrics_query(&track).is_none());
     }
+    #[test]
+    fn compact_battery_stays_clear_of_cover_and_spectrum() {
+        let typeface = skia_safe::FontMgr::default()
+            .match_family_style("Segoe UI", FontStyle::normal())
+            .unwrap();
+        let font = Font::from_typeface(typeface, 18.0);
+        let center = W as f32 / 2.0;
+        for charge in [1, 98, 100] {
+            let text_width = font.measure_str(format!("16:27  ·  {charge}%"), None).0;
+            for lyrics in [0.0, 0.5, 1.0] {
+                for focus in [0.0, 0.5, 1.0] {
+                    let width = 240.0 + 100.0 * lyrics;
+                    let right = center + (width + 16.0 * focus * (1.0 - lyrics)) / 2.0;
+                    let mut media = compact_media_layout(lyrics, width, text_width);
+                    fit_compact_media(&mut media, text_width, right, focus);
+                    let cover_end = media.cover_center_x + (34.0 + media.cover_extra) / 2.0;
+                    assert!(cover_end <= center - text_width / 2.0 - COMPACT_MEDIA_GAP + 0.001);
+                    assert!(media.bar_start - SPECTRUM_REVEAL_SHIFT
+                        >= center + text_width / 2.0 + COMPACT_MEDIA_GAP - 0.001);
+                    let end = media.bar_start + 8.0 * media.bar_gap + media.bar_width;
+                    assert!(end <= right - COMPACT_MEDIA_GAP - focus * (FOCUS_HIT_WIDTH + FOCUS_GAP) + 0.001);
+                    assert!(end - media.bar_start >= 20.0);
+                }
+            }
+        }
+    }
+
     #[test]
     fn focus_indicator_stays_in_header_and_clear_of_side_items() {
         for clock_width in [48.0, 58.0, 86.0] {
@@ -9161,7 +9214,7 @@ mod layout_tests {
                 let mut media = compact_media_layout(lyrics, width, clock_width);
                 let idle = compact_focus_bounds(right, 0.0, clock_width, &media, 0.0);
                 assert_eq!(idle.left - (center + clock_width / 2.0), 9.0);
-                make_room_for_focus(&mut media, clock_width, right - file_inset, 1.0);
+                fit_compact_media(&mut media, clock_width, right - file_inset, 1.0);
                 let focus = compact_focus_bounds(right, 0.0, clock_width, &media, 1.0);
                 let wave_end = media.bar_start + 8.0 * media.bar_gap + media.bar_width;
                 assert!(media.bar_start > center + clock_width / 2.0);

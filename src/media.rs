@@ -156,6 +156,9 @@ pub fn start(
                 if title.trim().is_empty() {
                     return None;
                 }
+                let source = session.SourceAppUserModelId()
+                    .map(|value| value.to_string())
+                    .unwrap_or_default();
                 let artist = props.Artist().map(|v| v.to_string()).unwrap_or_default();
                 let album = props.AlbumTitle().map(|v| v.to_string()).unwrap_or_default();
                 let playing = session
@@ -166,7 +169,8 @@ pub fn start(
                 let cached = last
                     .as_ref()
                     .and_then(|track| track.as_ref())
-                    .filter(|old| old.title == title && old.artist == artist);
+                    .filter(|old| old.source == source && old.title == title
+                        && old.artist == artist && old.album == album);
                 let cover = if let Some(existing) = cached.and_then(|old| old.cover.clone()) {
                     Some(existing)
                 } else if cached.is_none() || std::time::Instant::now() >= cover_retry {
@@ -219,10 +223,7 @@ pub fn start(
                         .and_then(|controls| controls.IsPlaybackPositionEnabled().ok())
                         .unwrap_or(false);
                 Some(Track {
-                    source: session
-                        .SourceAppUserModelId()
-                        .map(|value| value.to_string())
-                        .unwrap_or_default(),
+                    source,
                     position,
                     start,
                     end,

@@ -2,14 +2,14 @@
 
 Window Island invokes UxPlay as a separate program. The MIT license of Window Island applies to its original code. The receiver and the runtime DLLs are provided under their respective licenses.
 
-The Window Island 0.2.0 installer includes the backend from AirBridge for Windows v0.3.0, plus the GStreamer level plugin listed below. The AirBridge UI and Chromecast components are excluded.
+The Window Island installer includes the backend from AirBridge for Windows v0.3.0, plus the GStreamer level plugin listed below. The AirBridge UI and Chromecast components are excluded.
 
-- [UxPlay 1.74 source archive from this release](https://github.com/Mintflavored/window-island/releases/download/v0.2.0/UxPlay-1.74-source.zip)
+- [UxPlay 1.74 source archive from this release](https://github.com/Mintflavored/window-island/releases/download/v0.2.1/UxPlay-1.74-source.zip)
 - [UxPlay source revision](https://github.com/FDH2/UxPlay/tree/4e95a9ec013c52d8555d88dbc55abe346e94d56e)
 - [AirBridge backend build workflow](https://github.com/hull-cai/AirBridge-Windows/blob/v0.3.0/.github/workflows/release.yml)
 - [AirBridge backend packaging script](https://github.com/hull-cai/AirBridge-Windows/blob/v0.3.0/packaging/bundle-uxplay.ps1)
 - [AirBridge build log](https://github.com/hull-cai/AirBridge-Windows/actions/runs/39158368703)
-- [Bundled runtime license texts](https://github.com/Mintflavored/window-island/blob/v0.2.0/packaging/airplay-runtime-notices.txt)
+- [Bundled runtime license texts](https://github.com/Mintflavored/window-island/blob/v0.2.1/packaging/airplay-runtime-notices.txt)
 
 The MSYS2 package versions below come from the AirBridge build log. Each distributed DLL and GStreamer helper was checked byte-for-byte against the corresponding UCRT64 binary package. The optional GStreamer level plugin is from the explicitly listed 1.28.9 package. MSYS2 source archives include the packaging recipe and patches for their version.
 
