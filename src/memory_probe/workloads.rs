@@ -310,7 +310,6 @@ impl Workloads {
         app.pending_downloads.clear();
         app.download_presented = None;
         app.downloads_view = false;
-        app.mirror_view = false;
         app.mirror_reveal = None;
         app.airplay_error = None;
         app.reduce = false;
@@ -743,8 +742,7 @@ impl Workloads {
             "airplay_panel",
             |app| {
                 app.expanded = true;
-                app.quick_view = Some(Shortcut::Files);
-                app.mirror_view = true;
+                app.quick_view = Some(Shortcut::ScreenMirror);
             },
             |app, i| {
                 app.airplay_error = (i / 18 % 2 == 1).then_some("Приёмник AirPlay не запущен");
@@ -1008,13 +1006,13 @@ fn measure_workers() {
             screen_ocr::recognize_for_translation(monitor[i % monitor.len()].as_bytes()).unwrap(),
         );
     });
-    screen_translation::benchmark_live_translation((768, 450), &area, false, |operation| {
+    screen_translation::benchmark_live_translation((768, 450), &area, |operation| {
         worker("live_translation_area", 10, operation);
     });
-    screen_translation::benchmark_live_translation((1920, 1080), &monitor, true, |operation| {
+    screen_translation::benchmark_live_translation((1920, 1080), &monitor, |operation| {
         worker("live_monitor_1080p", 10, operation);
     });
-    screen_translation::benchmark_live_translation((3840, 2160), &scaled_4k, true, |operation| {
+    screen_translation::benchmark_live_translation((3840, 2160), &scaled_4k, |operation| {
         worker("live_monitor_4k", 10, operation);
     });
 }

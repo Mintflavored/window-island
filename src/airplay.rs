@@ -8,11 +8,11 @@ use std::{
         io::{AsRawHandle, FromRawHandle, OwnedHandle},
         process::CommandExt,
     },
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::mpsc,
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use windows::{
     core::PCWSTR,
@@ -30,19 +30,34 @@ use windows::{
 };
 
 const NAME: &str = "Window Island";
-const PORTS: &str = "39080";
-const INFO_PORT: u16 = 39081;
+const PORT: u16 = 39080;
 const BACKEND_VERSION: &str = "0.3.0";
+
+pub(super) fn autostart_enabled() -> bool {
+    use winreg::{enums::HKEY_CURRENT_USER, RegKey};
+    RegKey::predef(HKEY_CURRENT_USER)
+        .open_subkey(r"Software\WindowIsland")
+        .and_then(|key| key.get_value::<u32, _>("AirPlayAutostart"))
+        .unwrap_or(0) != 0
+}
+
+pub(super) fn set_autostart(enabled: bool) -> io::Result<()> {
+    use winreg::{enums::HKEY_CURRENT_USER, RegKey};
+    RegKey::predef(HKEY_CURRENT_USER)
+        .create_subkey(r"Software\WindowIsland")
+        .and_then(|(key, _)| key.set_value("AirPlayAutostart", &u32::from(enabled)))
+}
 
 pub struct Receiver {
     child: Child,
     _job: OwnedHandle,
     pin: u16,
-    _discovery: Option<Discovery>,
+    discovery: Discovery,
+    ready: bool,
 }
 
 impl Receiver {
-    pub fn start() -> io::Result<Self> {
+    pub fn start(wake: impl FnOnce() + Send + 'static) -> io::Result<Self> {
         let root = env::var_os("LOCALAPPDATA")
             .map(PathBuf::from)
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "LocalAppData"))?
@@ -51,40 +66,51 @@ impl Receiver {
         let interface = fs::read_to_string(root.join("interface-ip.txt"))
             .ok()
             .and_then(|value| value.trim().parse::<Ipv4Addr>().ok());
-        // Keep UxPlay's announcement on the default interface distinct from the
-        // public service name when we advertise on an explicitly chosen NIC.
-        let receiver_name = if interface.is_some() {
-            "Window Island Receiver"
-        } else {
-            NAME
-        };
         let backend = env::current_exe()
             .ok()
             .and_then(|path| path.parent().map(|directory| directory.join("AirPlay")))
             .map(|path| path.join(BACKEND_VERSION).join("backend"))
             .filter(|path| path.join("uxplay.exe").is_file())
             .unwrap_or_else(|| root.join(BACKEND_VERSION).join("backend"));
+        // Keep the built-in announcement distinct from the explicitly chosen NIC.
+        let name = if interface.is_some() { "Window Island Receiver" } else { NAME };
+        Self::start_backend(&backend, &root.join("receiver"), name, PORT, interface, wake)
+    }
+
+    fn start_backend(
+        backend: &Path, state: &Path, name: &str, port: u16, interface: Option<Ipv4Addr>,
+        wake: impl FnOnce() + Send + 'static,
+    ) -> io::Result<Self> {
         let executable = backend.join("uxplay.exe");
         if !executable.is_file() {
             return Err(io::Error::new(io::ErrorKind::NotFound, "uxplay.exe"));
         }
-        let state = root.join("receiver");
-        fs::create_dir_all(&state)?;
+        fs::create_dir_all(state)?;
         fs::write(state.join("receiver.conf"), "")?;
         let mut entropy = [0; 4];
         getrandom::fill(&mut entropy).map_err(|error| io::Error::other(error.to_string()))?;
         let pin = 1000 + (u32::from_le_bytes(entropy) % 9000) as u16;
         let pin_arg = pin.to_string();
+        let ports = port.to_string();
         let job = receiver_job()?;
-        let mut child = Command::new(executable)
-            .args([
+        let identity_path = state.join("device-id.txt");
+        let saved_id = fs::read_to_string(&identity_path).ok()
+            .and_then(|id| normalized_device_id(id.trim()));
+        let mut command = Command::new(executable);
+        if let Some(id) = &saved_id {
+            let mac = id.as_bytes().chunks_exact(2)
+                .map(|pair| std::str::from_utf8(pair).expect("ASCII device ID"))
+                .collect::<Vec<_>>().join(":");
+            command.args(["-m", &mac]);
+        }
+        let mut child = command.args([
                 "-rc",
                 "receiver.conf",
                 "-n",
-                receiver_name,
+                name,
                 "-nh",
                 "-p",
-                PORTS,
+                &ports,
                 "-pin",
                 &pin_arg,
                 "-reg",
@@ -97,7 +123,7 @@ impl Receiver {
                 "wasapisink",
                 "-nofreeze",
             ])
-            .current_dir(&state)
+            .current_dir(state)
             .env("GST_PLUGIN_PATH_1_0", backend.join("gstreamer-1.0"))
             .env("GST_PLUGIN_SYSTEM_PATH_1_0", "")
             .env(
@@ -117,12 +143,14 @@ impl Receiver {
             let _ = child.wait();
             return Err(io::Error::other(error));
         }
-        let discovery = interface.map(Discovery::start);
+        let learn_identity = saved_id.is_none().then_some(identity_path);
+        let discovery = Discovery::start(interface, port + 1, learn_identity, wake);
         Ok(Self {
             child,
             _job: job,
             pin,
-            _discovery: discovery,
+            discovery,
+            ready: false,
         })
     }
 
@@ -134,14 +162,34 @@ impl Receiver {
         self.pin
     }
 
-    pub fn running(&mut self) -> bool {
-        matches!(self.child.try_wait(), Ok(None))
+    pub fn ready(&self) -> bool {
+        self.ready
+    }
+
+    pub fn poll(&mut self) -> Result<bool, &'static str> {
+        if !matches!(self.child.try_wait(), Ok(None)) {
+            return Err("Приёмник AirPlay остановился");
+        }
+        if self.ready {
+            return Ok(false);
+        }
+        match self.discovery.ready.try_recv() {
+            Ok(true) => {
+                self.ready = true;
+                Ok(true)
+            }
+            Ok(false) | Err(mpsc::TryRecvError::Disconnected) => {
+                Err("AirPlay не ответил при запуске")
+            }
+            Err(mpsc::TryRecvError::Empty) => Ok(false),
+        }
     }
 }
 
 impl Drop for Receiver {
     fn drop(&mut self) {
         let _ = self.child.kill();
+        let _ = self.child.wait();
     }
 }
 
@@ -162,39 +210,65 @@ fn receiver_job() -> io::Result<OwnedHandle> {
     Ok(handle)
 }
 
-// UxPlay's built-in responder can advertise on a VPN adapter. On a configured
-// home Ethernet, publish the same records using the address chosen during setup.
-struct Discovery(mpsc::Sender<()>);
+// Check the local RTSP service before displaying the pairing code. On an
+// explicitly selected adapter also publish UxPlay's records on that interface.
+struct Discovery {
+    stop: mpsc::Sender<()>,
+    ready: mpsc::Receiver<bool>,
+}
 
 impl Discovery {
-    fn start(address: Ipv4Addr) -> Self {
+    fn start(
+        interface: Option<Ipv4Addr>, info_port: u16, learn_identity: Option<PathBuf>,
+        wake: impl FnOnce() + Send + 'static,
+    ) -> Self {
         let (stop, stopped) = mpsc::channel();
+        let (report, ready) = mpsc::channel();
         thread::spawn(move || {
-            for _ in 0..16 {
-                if let Ok((device_id, info)) = receiver_info() {
-                    let _ = advertise(address, &device_id, &info, stopped);
-                    break;
+            let started = Instant::now();
+            let deadline = started + Duration::from_secs(20);
+            loop {
+                if let Ok((device_id, info)) = receiver_info(info_port) {
+                    // Record the ID already used by UxPlay. Generating a new one
+                    // on upgrade could invalidate an iPhone's existing pairing.
+                    if let Some(path) = learn_identity {
+                        let _ = fs::write(path, &device_id);
+                    }
+                    if report.send(true).is_ok() {
+                        wake();
+                        if let Some(address) = interface {
+                            let _ = advertise(address, info_port, &device_id, &info, stopped);
+                        }
+                    }
+                    return;
                 }
-                if stopped.recv_timeout(Duration::from_millis(350))
+                if Instant::now() >= deadline {
+                    if report.send(false).is_ok() {
+                        wake();
+                    }
+                    return;
+                }
+                let delay = if started.elapsed() < Duration::from_secs(2) { 100 } else { 350 };
+                if stopped.recv_timeout(Duration::from_millis(delay))
                     != Err(mpsc::RecvTimeoutError::Timeout)
                 {
-                    break;
+                    return;
                 }
             }
         });
-        Self(stop)
+        Self { stop, ready }
     }
 }
 
 impl Drop for Discovery {
     fn drop(&mut self) {
-        let _ = self.0.send(());
+        let _ = self.stop.send(());
     }
 }
 
-fn receiver_info() -> io::Result<(String, plist::Dictionary)> {
+fn receiver_info(info_port: u16) -> io::Result<(String, plist::Dictionary)> {
     let bad_response = || io::Error::new(io::ErrorKind::InvalidData, "AirPlay info response");
-    let socket = SocketAddr::from((Ipv4Addr::LOCALHOST, INFO_PORT));
+    let socket = SocketAddr::from((Ipv4Addr::LOCALHOST, info_port));
     let timeout = Duration::from_millis(450);
     let mut stream = TcpStream::connect_timeout(&socket, timeout)?;
     stream.set_read_timeout(Some(timeout))?;
@@ -233,8 +307,15 @@ fn receiver_info() -> io::Result<(String, plist::Dictionary)> {
     let id = info
         .get("deviceID")
         .and_then(plist::Value::as_string)
+        .and_then(normalized_device_id)
         .ok_or_else(bad_response)?;
-    Ok((id.replace(':', "").to_ascii_uppercase(), info))
+    Ok((id, info))
+}
+
+fn normalized_device_id(value: &str) -> Option<String> {
+    let value = value.replace(':', "");
+    (value.len() == 12 && value.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .then(|| value.to_ascii_uppercase())
 }
 
 fn txt_properties(mut raw: &[u8]) -> Option<HashMap<String, String>> {
@@ -253,6 +334,7 @@ fn txt_properties(mut raw: &[u8]) -> Option<HashMap<String, String>> {
 
 fn advertise(
     ip: Ipv4Addr,
+    port: u16,
     device_id: &str,
     info: &plist::Dictionary,
     stopped: mpsc::Receiver<()>,
@@ -279,7 +361,7 @@ fn advertise(
             .and_then(txt_properties)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, field))?;
         services.push(
-            ServiceInfo::new(kind, &name, &host, IpAddr::V4(ip), INFO_PORT, txt)
+            ServiceInfo::new(kind, &name, &host, IpAddr::V4(ip), port, txt)
                 .map_err(io::Error::other)?,
         );
     }
@@ -301,4 +383,42 @@ fn advertise(
     }
     let _ = daemon.shutdown();
     result.map_err(io::Error::other)
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires the installed UxPlay runtime and free test ports 39180–39182"]
+    fn installed_receiver_reports_ready_and_keeps_identity_after_restart() {
+        let backend = PathBuf::from(env::var_os("LOCALAPPDATA").unwrap())
+            .join("WindowIsland").join("AirPlay").join(BACKEND_VERSION).join("backend");
+        let state = env::temp_dir().join(format!("window-island-airplay-test-{}", std::process::id()));
+        let mut first_identity = None;
+        let mut first_key = None;
+        for _ in 0..2 {
+            let started = Instant::now();
+            let (wake, ready) = mpsc::channel();
+            let mut receiver = Receiver::start_backend(&backend, &state, "Window Island Test", 39180, None, move || {
+                let _ = wake.send(());
+            }).expect("start installed receiver");
+            assert!(!receiver.ready());
+            ready.recv_timeout(Duration::from_secs(22)).expect("receiver readiness notification");
+            assert!(receiver.poll().expect("poll installed receiver"));
+            assert!(receiver.ready());
+            eprintln!("airplay_ready_ms={}", started.elapsed().as_millis());
+            assert!(!receiver.poll().unwrap(), "readiness is reported once");
+            let (identity, _) = receiver_info(39181).expect("query running receiver");
+            let saved = fs::read_to_string(state.join("device-id.txt")).expect("saved identity");
+            assert_eq!(identity, saved);
+            let key = fs::read(state.join("receiver.pem")).expect("pairing key");
+            if let Some(first) = &first_identity {
+                assert_eq!(&identity, first);
+                assert!(first_key.as_ref() == Some(&key), "pairing key changed after restart");
+            } else {
+                first_identity = Some(identity);
+                first_key = Some(key);
+            }
+        }
+    }
 }

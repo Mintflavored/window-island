@@ -141,90 +141,49 @@ pub(super) fn show_live(
         return Err("Область слишком большая");
     }
     LIVE_STATE.store(LIVE_RUNNING, Ordering::Release);
-    let translations = if mode == screen_search::TranslationMode::Monitor {
-        LiveTranslations::Monitor(HashMap::new())
-    } else {
-        LiveTranslations::Area { source: String::new(), translation: String::new() }
-    };
-    let result = run_live(area, (width, height), translations, report);
+    let result = run_live(area, (width, height), mode, report);
     LIVE_STATE.store(0, Ordering::Release);
     result
 }
 
-enum LiveTranslations {
-    Area { source: String, translation: String },
-    Monitor(HashMap<String, String>),
+#[derive(Default)]
+struct LiveTranslations {
+    cache: HashMap<String, String>,
 }
 
 impl LiveTranslations {
     fn visible(&self, source: &[screen_ocr::TextLine]) -> Vec<screen_ocr::TextLine> {
-        match self {
-            Self::Area { source: previous, translation }
-                if !source.is_empty() && *previous == source_text(source) =>
-            {
-                position_translation(source, translation)
-                    .into_iter()
-                    .map(|block| screen_ocr::TextLine {
-                        text: block.text.to_owned(),
-                        bounds: block.bounds,
-                    })
-                    .collect()
-            }
-            Self::Area { .. } => Vec::new(),
-            Self::Monitor(cache) => source.iter().filter_map(|line| {
-                Some(screen_ocr::TextLine {
-                    text: cache.get(line.text.trim())?.clone(),
-                    bounds: line.bounds,
-                })
-            }).collect(),
-        }
+        source.iter().filter_map(|line| {
+            Some(screen_ocr::TextLine {
+                text: self.cache.get(line.text.trim())?.clone(),
+                bounds: line.bounds,
+            })
+        }).collect()
     }
 
     fn refresh(
-        &mut self, source: &[screen_ocr::TextLine], mut request: impl FnMut(&[&str]) -> Result<String, &'static str>,
+        &mut self, source: &[screen_ocr::TextLine],
+        mut request: impl FnMut(&[&str]) -> Result<Vec<String>, &'static str>,
     ) -> Result<bool, &'static str> {
-        if source.is_empty() {
+        if self.cache.len() > 2_048 {
+            let visible: HashSet<_> = source.iter().map(|line| line.text.trim()).collect();
+            self.cache.retain(|line, _| visible.contains(line.as_str()));
+        }
+        let mut unique = HashSet::new();
+        let missing: Vec<_> = source.iter()
+            .map(|line| line.text.trim())
+            .filter(|&line| !self.cache.contains_key(line) && unique.insert(line))
+            .take(32)
+            .collect();
+        if missing.is_empty() {
             return Ok(false);
         }
-        match self {
-            Self::Area { source: previous, translation } => {
-                let current = source_text(source);
-                if *previous == current {
-                    return Ok(false);
-                }
-                let lines: Vec<_> = source.iter().map(|line| line.text.as_str()).collect();
-                *translation = request(&lines)?;
-                *previous = current;
-            }
-            Self::Monitor(cache) => {
-                if cache.len() > 2_048 {
-                    let live_lines: HashSet<_> = source.iter().map(|line| line.text.trim()).collect();
-                    cache.retain(|line, _| live_lines.contains(line.as_str()));
-                }
-                let mut unique = HashSet::new();
-                let missing: Vec<_> = source.iter()
-                    .map(|line| line.text.trim())
-                    .filter(|&line| !cache.contains_key(line) && unique.insert(line))
-                    .take(32)
-                    .collect();
-                if missing.is_empty() {
-                    return Ok(false);
-                }
-                let translated = request(&missing)?;
-                let lines: Vec<_> = translated.lines().map(str::trim).filter(|line| !line.is_empty()).collect();
-                if lines.len() == missing.len() {
-                    cache.extend(missing.into_iter().zip(lines)
-                        .map(|(original, translated)| (original.to_owned(), translated.to_owned())));
-                } else if missing.len() == 1 {
-                    cache.insert(missing[0].to_owned(), translated);
-                } else {
-                    // A merged response cannot be placed reliably. Retry only the missing strings.
-                    for original in missing {
-                        cache.insert(original.to_owned(), request(&[original])?);
-                    }
-                }
-            }
+        let translated = request(&missing)?;
+        if translated.len() != missing.len() {
+            return Err("Не удалось сопоставить строки перевода");
         }
+        self.cache.extend(missing.into_iter().zip(translated)
+            .map(|(original, translated)| (original.to_owned(), translated)));
         Ok(true)
     }
 }
@@ -243,8 +202,9 @@ fn present_live(
 }
 
 fn run_live(
-    area: &[u8; HEADER_BYTES], size: (i32, i32), mut translations: LiveTranslations, report: impl Fn(&str),
+    area: &[u8; HEADER_BYTES], size: (i32, i32), mode: screen_search::TranslationMode, report: impl Fn(&str),
 ) -> Result<(), &'static str> {
+    let mut translations = LiveTranslations::default();
     let mut ocr = screen_ocr::LiveRecognizer::new()?;
     let mut overlay = LiveOverlay::open(area)?;
     report("Живой перевод · Esc");
@@ -292,7 +252,8 @@ fn run_live(
             }
             match result {
                 Ok(true) => {
-                    retry_at = Instant::now() + Duration::from_secs(2);
+                    let delay = if mode == screen_search::TranslationMode::Monitor { 2 } else { 1 };
+                    retry_at = Instant::now() + Duration::from_secs(delay);
                     report("Живой перевод · Esc");
                 }
                 Ok(false) => {}
@@ -313,10 +274,6 @@ fn run_live(
     }
     Ok(())
 }
-fn source_text(lines: &[screen_ocr::TextLine]) -> String {
-    lines.iter().map(|line| line.text.as_str()).collect::<Vec<_>>().join("\n")
-}
-
 fn translation_agent() -> ureq::Agent {
     ureq::AgentBuilder::new()
         .timeout(Duration::from_secs(8))
@@ -324,33 +281,56 @@ fn translation_agent() -> ureq::Agent {
         .build()
 }
 
-fn translate(lines: &[screen_ocr::TextLine]) -> Result<String, &'static str> {
+fn translate(lines: &[screen_ocr::TextLine]) -> Result<Vec<String>, &'static str> {
     let source: Vec<_> = lines.iter().map(|line| line.text.as_str()).collect();
     translate_while(&source, &translation_agent(), || true)
 }
 
 fn translate_while(
-    lines: &[&str], agent: &ureq::Agent, mut running: impl FnMut() -> bool,
-) -> Result<String, &'static str> {
-    const CHUNK_BYTES: usize = 3_600;
-    let mut chunk = String::new();
-    let mut result = String::new();
-    for line in lines {
-        if chunk.len() + line.len() + 1 > CHUNK_BYTES && !chunk.is_empty() {
-            if !running() { return Err("Перевод остановлен"); }
-            result.push_str(translate_chunk(agent, chunk.trim_end())?.trim_end());
-            result.push('\n');
-            chunk.clear();
-        }
-        chunk.push_str(line);
-        chunk.push('\n');
-    }
-    if !running() { return Err("Перевод остановлен"); }
-    result.push_str(&translate_chunk(agent, chunk.trim_end())?);
-    Ok(result)
+    lines: &[&str], agent: &ureq::Agent, running: impl FnMut() -> bool,
+) -> Result<Vec<String>, &'static str> {
+    translate_rows(lines, running, |url| translate_chunk(agent, url))
 }
 
-fn translate_chunk(agent: &ureq::Agent, text: &str) -> Result<String, &'static str> {
+fn translate_rows(
+    lines: &[&str],
+    mut running: impl FnMut() -> bool,
+    mut request: impl FnMut(&Url) -> Result<String, &'static str>,
+) -> Result<Vec<String>, &'static str> {
+    const MAX_URL_BYTES: usize = 12_000;
+    const MAX_ROWS: usize = 32;
+    let mut translated = Vec::with_capacity(lines.len());
+    for batch in lines.chunks(MAX_ROWS) {
+        let mut pending = vec![batch];
+        while let Some(rows) = pending.pop() {
+            if !running() {
+                return Err("Перевод остановлен");
+            }
+            let url = translation_url(&rows.join("\n"));
+            if url.as_str().len() <= MAX_URL_BYTES {
+                let text = request(&url)?;
+                if rows.len() == 1 {
+                    translated.push(text.split_whitespace().collect::<Vec<_>>().join(" "));
+                    continue;
+                }
+                let parts: Vec<_> = text.lines().map(str::trim).filter(|line| !line.is_empty()).collect();
+                if parts.len() == rows.len() {
+                    translated.extend(parts.into_iter().map(str::to_owned));
+                    continue;
+                }
+            } else if rows.len() == 1 {
+                return Err("Много текста · выдели меньшую область");
+            }
+            // Smaller requests retain more context than translating every row individually.
+            let (left, right) = rows.split_at(rows.len() / 2);
+            pending.push(right);
+            pending.push(left);
+        }
+    }
+    Ok(translated)
+}
+
+fn translation_url(text: &str) -> Url {
     let mut url = Url::parse("https://translate.googleapis.com/translate_a/single")
         .expect("valid Google translation URL");
     url.query_pairs_mut()
@@ -359,9 +339,10 @@ fn translate_chunk(agent: &ureq::Agent, text: &str) -> Result<String, &'static s
         .append_pair("tl", "ru")
         .append_pair("dt", "t")
         .append_pair("q", text);
-    if url.as_str().len() > 12_000 {
-        return Err("Много текста · выдели меньшую область");
-    }
+    url
+}
+
+fn translate_chunk(agent: &ureq::Agent, url: &Url) -> Result<String, &'static str> {
     let response = agent.get(url.as_str())
         .call()
         .map_err(|error| match error {
@@ -388,22 +369,10 @@ struct Block<'a> {
     bounds: [f32; 4],
 }
 
-fn position_translation<'a>(source: &[screen_ocr::TextLine], translation: &'a str) -> Vec<Block<'a>> {
-    let lines: Vec<_> = translation.lines().map(str::trim).filter(|line| !line.is_empty()).collect();
-    if lines.len() == source.len() {
-        return source.iter().zip(lines)
-            .map(|(line, text)| Block { text, bounds: line.bounds })
-            .collect();
-    }
-
-    let mut bounds = [1.0_f32, 1.0, 0.0, 0.0];
-    for line in source {
-        bounds[0] = bounds[0].min(line.bounds[0]);
-        bounds[1] = bounds[1].min(line.bounds[1]);
-        bounds[2] = bounds[2].max(line.bounds[2]);
-        bounds[3] = bounds[3].max(line.bounds[3]);
-    }
-    vec![Block { text: translation, bounds }]
+fn position_translation<'a>(source: &[screen_ocr::TextLine], translation: &'a [String]) -> Vec<Block<'a>> {
+    source.iter().zip(translation)
+        .map(|(line, text)| Block { text, bounds: line.bounds })
+        .collect()
 }
 
 fn block_rect(bounds: [f32; 4], (w, h): (i32, i32)) -> Rect {
@@ -479,7 +448,7 @@ mod tests {
         let source = screen_ocr::recognize_for_translation(input.as_bytes()).unwrap();
         assert_eq!(source.len(), 2);
         let translated = translate(&source).unwrap();
-        assert!(translated.chars().any(|c| matches!(c, 'А'..='я')));
+        assert!(translated.iter().flat_map(|line| line.chars()).any(|c| matches!(c, 'А'..='я')));
         let blocks = position_translation(&source, &translated);
         assert_eq!(blocks.len(), 2);
         let rendered = render(&image, &blocks).unwrap();
@@ -500,16 +469,16 @@ mod tests {
     }
 
     #[test]
-    fn monitor_requests_only_new_lines_and_reuses_moved_ones() {
+    fn live_translation_requests_only_new_lines_and_reuses_moved_ones() {
         let line = |text: &str, y| screen_ocr::TextLine {
             text: text.to_owned(),
             bounds: [0.1, y, 0.8, y + 0.1],
         };
         let first = [line("Settings", 0.1), line("Loading", 0.3)];
-        let mut translations = LiveTranslations::Monitor(HashMap::new());
+        let mut translations = LiveTranslations::default();
         assert!(translations.refresh(&first, |missing| {
             assert_eq!(missing, ["Settings", "Loading"]);
-            Ok("Настройки\nЗагрузка".into())
+            Ok(vec!["Настройки".into(), "Загрузка".into()])
         }).unwrap());
 
         let second = [line("Settings", 0.2), line("Done", 0.4), line("Done", 0.6)];
@@ -518,7 +487,7 @@ mod tests {
         assert_eq!(visible[0], line("Настройки", 0.2));
         assert!(translations.refresh(&second, |missing| {
             assert_eq!(missing, ["Done"]);
-            Ok("Готово".into())
+            Ok(vec!["Готово".into()])
         }).unwrap());
         assert_eq!(translations.visible(&second), [
             line("Настройки", 0.2), line("Готово", 0.4), line("Готово", 0.6),
@@ -529,19 +498,49 @@ mod tests {
     }
 
     #[test]
+    fn merged_response_is_retried_without_covering_other_rows() {
+        let mut requests = Vec::new();
+        let translated = translate_rows(&["Open menu", "Save changes"], || true, |url| {
+            let text = url.query_pairs().find(|(key, _)| key == "q").unwrap().1.into_owned();
+            let reply = match text.as_str() {
+                "Open menu" => "Открыть меню",
+                "Save changes" => "Сохранить\nизменения",
+                _ => "Открыть меню и сохранить изменения",
+            };
+            requests.push(text);
+            Ok(reply.into())
+        }).unwrap();
+        assert_eq!(requests, ["Open menu\nSave changes", "Open menu", "Save changes"]);
+        assert_eq!(translated, ["Открыть меню", "Сохранить изменения"]);
+    }
+
+    #[test]
+    fn request_budget_accounts_for_encoded_characters() {
+        let row = "日".repeat(780);
+        let mut count = 0;
+        let result = translate_rows(&[&row, &row], || true, |url| {
+            count += 1;
+            assert!(url.as_str().len() <= 12_000);
+            Ok("Перевод".into())
+        }).unwrap();
+        assert_eq!(count, 2);
+        assert_eq!(result, ["Перевод", "Перевод"]);
+    }
+
+    #[test]
     fn translation_stays_over_source_rows() {
         let source = [
             screen_ocr::TextLine { text: "Good morning".into(), bounds: [0.1, 0.2, 0.7, 0.3] },
             screen_ocr::TextLine { text: "Please wait here".into(), bounds: [0.2, 0.6, 0.8, 0.7] },
         ];
         let response = json!([[["Доброе утро\n", source[0].text], ["Подождите здесь", source[1].text]]]);
-        let text = translation_text(&response).unwrap();
+        let source_text = ["Good morning", "Please wait here"];
+        let text = translate_rows(&source_text, || true, |_| Ok(translation_text(&response).unwrap())).unwrap();
         let blocks = position_translation(&source, &text);
         assert_eq!(blocks[0].bounds, source[0].bounds);
         assert_eq!(blocks[1].text, "Подождите здесь");
         assert_eq!(blocks[1].bounds, source[1].bounds);
-        let reflowed = position_translation(&source, "Доброе утро, подождите здесь");
-        assert_eq!(reflowed[0].bounds, [0.1, 0.2, 0.8, 0.7]);
+
 
         let mut photo = skia_safe::surfaces::raster_n32_premul((320, 160)).unwrap();
         photo.canvas().clear(Color::RED);
@@ -560,14 +559,10 @@ mod tests {
 
 #[cfg(test)]
 pub(crate) fn benchmark_live_translation(
-    display_size: (i32, i32), frames: &[skia_safe::Data], monitor: bool,
+    display_size: (i32, i32), frames: &[skia_safe::Data],
     mut measure: impl FnMut(&mut dyn FnMut(usize)),
 ) {
-    let mut translations = if monitor {
-        LiveTranslations::Monitor(HashMap::new())
-    } else {
-        LiveTranslations::Area { source: String::new(), translation: String::new() }
-    };
+    let mut translations = LiveTranslations::default();
     let mut tiles = live_tiles::Tiles::default();
     let mut ocr = screen_ocr::LiveRecognizer::new().unwrap();
     let mut last_frame = None;
@@ -583,13 +578,13 @@ pub(crate) fn benchmark_live_translation(
             sequence += 1;
             Ok(lines.iter().enumerate().map(|(index, _)| {
                 format!("Тестовый перевод строки №{}", index + 1)
-            }).collect::<Vec<_>>().join("\n"))
+            }).collect())
         }).unwrap();
         let visible = translations.visible(source);
         assert_eq!(visible.len(), source.len());
         std::hint::black_box(tiles.update(display_size, &visible).unwrap());
     });
-    if monitor && !frames.is_empty() {
+    if !frames.is_empty() {
         assert!(sequence <= frames.len(), "a cached frame requested translation again");
     }
 }

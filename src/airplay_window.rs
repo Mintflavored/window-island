@@ -5,7 +5,7 @@ use std::{
 };
 
 use skia_safe::{BlendMode, Canvas, ClipOp, Color, Paint, PathBuilder, Rect};
-use windows::core::w;
+use windows::core::{w, BOOL};
 use windows::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM},
     Graphics::{
@@ -24,7 +24,7 @@ use windows::Win32::{
         Input::KeyboardAndMouse::{GetCapture, ReleaseCapture, SetCapture, VK_ESCAPE},
         Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
         WindowsAndMessaging::{
-            CreateWindowExW, DestroyWindow, GetAncestor, GetClassNameW, GetClientRect,
+            CreateWindowExW, DestroyWindow, EnumWindows, GetAncestor, GetClassNameW, GetClientRect,
             GetCursorPos, GetWindow, GetWindowLongW, GetWindowRect, GetWindowTextW,
             GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, LoadCursorW,
             PostMessageW, SetCursor, SetWindowLongW, SetWindowPos, ShowWindow,
@@ -73,6 +73,10 @@ impl VideoWindow {
         }
     }
 
+    fn visible(self) -> bool {
+        self.exists() && unsafe { IsWindowVisible(self.hwnd).as_bool() && !IsIconic(self.hwnd).as_bool() }
+    }
+
     fn reset_region(self) {
         if self.exists() {
             unsafe { SetWindowRgn(self.hwnd, None, true) };
@@ -95,7 +99,7 @@ thread_local! {
 pub(super) struct Observer(HWINEVENTHOOK);
 
 impl Observer {
-    pub(super) fn start(pid: u32, proxy: EventLoopProxy<()>) -> Option<Self> {
+    pub(super) fn start(pid: u32, proxy: EventLoopProxy<()>) -> Self {
         let hook = unsafe {
             SetWinEventHook(
                 EVENT_OBJECT_DESTROY,
@@ -107,9 +111,6 @@ impl Observer {
                 WINEVENT_OUTOFCONTEXT,
             )
         };
-        if hook.is_invalid() {
-            return None;
-        }
         WATCH.with(|slot| {
             *slot.borrow_mut() = Some(WatchState {
                 pid,
@@ -119,7 +120,40 @@ impl Observer {
                 proxy,
             });
         });
-        Some(Self(hook))
+        Self(hook)
+    }
+
+    pub(super) fn showing_video(&self) -> bool {
+        WATCH.with(|slot| {
+            slot.borrow().as_ref().is_some_and(|watch| {
+                watch.seen.is_some_and(|hwnd| VideoWindow { hwnd, pid: watch.pid }.visible())
+            })
+        })
+    }
+
+    pub(super) fn recover_window(&self) {
+        let pid = WATCH.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            let watch = slot.as_mut()?;
+            if let Some(hwnd) = watch.seen {
+                let current = VideoWindow { hwnd, pid: watch.pid };
+                if current.exists() {
+                    if self.0.is_invalid() {
+                        if let Some(backplate) = &mut watch.backplate {
+                            backplate.refresh();
+                        }
+                    }
+                    return (!current.visible()).then_some(watch.pid);
+                }
+            }
+            watch.seen = None;
+            watch.pending = None;
+            watch.backplate = None;
+            Some(watch.pid)
+        });
+        if let Some(window) = pid.and_then(find_video_window) {
+            queue_video_window(window.hwnd);
+        }
     }
 
     pub(super) fn take_window(&self) -> Option<VideoWindow> {
@@ -129,8 +163,8 @@ impl Observer {
 
 impl Drop for Observer {
     fn drop(&mut self) {
-        unsafe {
-            let _ = UnhookWinEvent(self.0);
+        if !self.0.is_invalid() {
+            unsafe { let _ = UnhookWinEvent(self.0); }
         }
         if let Some(window) = WATCH.with(|slot| slot.borrow_mut().take()?.pending) {
             window.reset_region();
@@ -160,6 +194,7 @@ unsafe extern "system" fn window_event(
                 watch.seen = None;
                 watch.pending = None;
                 watch.backplate = None;
+                let _ = watch.proxy.send_event(());
             }
         });
         return;
@@ -176,6 +211,9 @@ unsafe extern "system" fn window_event(
             if let Some(backplate) = &mut watch.backplate {
                 backplate.refresh();
             }
+            if event != EVENT_OBJECT_LOCATIONCHANGE {
+                let _ = watch.proxy.send_event(());
+            }
             true
         });
         if already_seen {
@@ -189,6 +227,27 @@ unsafe extern "system" fn window_event(
     {
         return;
     }
+    queue_video_window(hwnd);
+}
+
+fn find_video_window(pid: u32) -> Option<VideoWindow> {
+    unsafe extern "system" fn inspect(hwnd: HWND, context: LPARAM) -> BOOL {
+        // EnumWindows calls back synchronously for the lifetime of this context.
+        let candidate = unsafe { &mut *(context.0 as *mut VideoWindow) };
+        let window = VideoWindow { hwnd, pid: candidate.pid };
+        if window.visible() && is_video_window(hwnd) {
+            *candidate = window;
+            return false.into();
+        }
+        true.into()
+    }
+
+    let mut result = VideoWindow { hwnd: HWND::default(), pid };
+    let _ = unsafe { EnumWindows(Some(inspect), LPARAM(&mut result as *mut VideoWindow as isize)) };
+    (!result.hwnd.is_invalid()).then_some(result)
+}
+
+fn queue_video_window(hwnd: HWND) {
     let new_window = WATCH.with(|slot| {
         let mut slot = slot.borrow_mut();
         let watch = slot.as_mut()?;
@@ -196,7 +255,7 @@ unsafe extern "system" fn window_event(
             hwnd,
             pid: watch.pid,
         };
-        if !window.exists() {
+        if watch.seen == Some(hwnd) || !window.visible() {
             return None;
         }
         watch.backplate = None;
@@ -205,7 +264,7 @@ unsafe extern "system" fn window_event(
         Some((window, watch.proxy.clone()))
     });
     if let Some((window, proxy)) = new_window {
-        set_clip(window.hwnd, CreateRectRgn(0, 0, 0, 0), true);
+        set_clip(window.hwnd, unsafe { CreateRectRgn(0, 0, 0, 0) }, true);
         make_borderless(window.hwnd);
         let _ = proxy.send_event(());
     }

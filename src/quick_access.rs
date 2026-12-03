@@ -19,9 +19,10 @@ pub enum Shortcut {
     Files,
     ScreenText,
     ScreenTranslate,
+    ScreenMirror,
 }
 impl Shortcut {
-    pub const ALL: [Self; 17] = [
+    pub const ALL: [Self; 18] = [
         Self::Search,
         Self::AudioDevices,
         Self::Timer,
@@ -39,6 +40,7 @@ impl Shortcut {
         Self::Spotify,
         Self::ScreenText,
         Self::ScreenTranslate,
+        Self::ScreenMirror,
     ];
     pub fn mask(self) -> u32 {
         1 << self as u32
@@ -62,6 +64,7 @@ impl Shortcut {
             Self::Files => "Файлы",
             Self::ScreenText => "Текст с экрана",
             Self::ScreenTranslate => "Перевод с фото",
+            Self::ScreenMirror => "Экран iPhone",
         }
     }
 }
@@ -198,6 +201,9 @@ mod tests {
         assert_eq!(Shortcut::Notifications.mask(), 1 << 10);
         assert_eq!(Shortcut::Codex.mask(), 1 << 11);
         assert_eq!(Shortcut::Claude.mask(), 1 << 12);
+        assert_eq!(Shortcut::Files.mask(), 1 << 14);
+        assert_eq!(Shortcut::ScreenTranslate.mask(), 1 << 16);
+        assert_eq!(Shortcut::ScreenMirror.mask(), 1 << 17);
         let old = Shortcuts(Shortcut::Notifications.mask(), 0);
         assert!(old.has(Shortcut::Notifications));
         assert!(!old.has(Shortcut::Codex));

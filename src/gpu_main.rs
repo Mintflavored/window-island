@@ -1,6 +1,8 @@
 #![windows_subsystem = "windows"]
 mod airplay;
 mod airplay_window;
+mod updates;
+mod updates_ui;
 mod assistant_status;
 mod audio_devices;
 mod audio_meter;
@@ -458,14 +460,13 @@ struct Panel {
     inline_windows: bool,
     windows_count: usize,
     shortcut_offset: f32,
-    utility_offset: f32,
 }
 impl Panel {
     fn pages(&self) -> usize {
         self.sessions.div_ceil(PAGE_SIZE).max(1)
     }
     fn base(&self) -> f32 {
-        PANEL_TOP + self.shortcut_offset + self.utility_offset
+        PANEL_TOP + self.shortcut_offset
     }
     fn top(&self) -> f32 {
         self.base() + if self.media { 94.0 } else { 0.0 }
@@ -550,6 +551,7 @@ enum Icon {
     Close,
     Trash,
     Download,
+    Upgrade,
     OpenExternal,
     Eye,
     EyeOff,
@@ -636,6 +638,8 @@ const SETTINGS_GROUP_PAD: f32 = CONTROL_GAP;
 const SETTINGS_GROUP_GAP: f32 = SECTION_GAP;
 const SETTINGS_INSET: f32 = 8.0;
 const SETTINGS_ROW_STEP: f32 = BUTTON_SIZE + 6.0;
+const PLACEMENT_ROW_GAP: f32 = 4.0;
+const SHORTCUT_PREVIEW_STEP: f32 = BUTTON_SIZE + PLACEMENT_ROW_GAP;
 const SETTINGS_NEXT_GROUP: f32 = BUTTON_SIZE + SETTINGS_GROUP_PAD * 2.0 + SETTINGS_GROUP_GAP;
 const SETTINGS_RIGHT: f32 = RIGHT - SETTINGS_INSET;
 const SETTINGS_LABEL_LEFT: f32 = LEFT + 12.0;
@@ -651,7 +655,7 @@ fn settings_group(first_top: f32, last_bottom: f32) -> Rect {
 }
 
 fn draw_settings_group(canvas: &skia_safe::Canvas, bounds: Rect, alpha: u8) {
-    rounded(canvas, bounds, 14.0, Color::from_argb(alpha, 16, 16, 17));
+    rounded(canvas, bounds, 14.0, Color::from_argb(alpha, 16, 19, 26));
 }
 
 fn music_settings_bounds() -> Rect {
@@ -720,8 +724,8 @@ fn shortcut_setting_row(index: usize, overflow: f32) -> Rect {
     let width = (RIGHT - LEFT - 2.0 * SETTINGS_INSET - gap) / 2.0;
     let x = LEFT + SETTINGS_INSET + (index % 2) as f32 * (width + gap);
     let preview_rows = 1.0 + overflow / SHORTCUT_ROW_STEP;
-    let y = placement_button().bottom + CONTROL_GAP + preview_rows * LIST_STEP
-        + (index / 2) as f32 * LIST_STEP;
+    let y = placement_button().bottom + 2.0 * CONTROL_GAP + (preview_rows - 1.0) * SHORTCUT_PREVIEW_STEP + BUTTON_SIZE
+        + (index / 2) as f32 * (BUTTON_SIZE + PLACEMENT_ROW_GAP);
     Rect::from_xywh(x, y, width, BUTTON_SIZE)
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -759,17 +763,14 @@ fn settings_height(open: bool, overflow: f32) -> f32 {
 fn shortcut_preview_rect(rect: Rect) -> Rect {
     let center = W as f32 / 2.0;
     let x = center + (rect.center_x() - center) * 0.90 - rect.width() / 2.0;
-    let y = if rect.top < PANEL_TOP {
-        0.0
-    } else {
-        (1.0 + (rect.top - PANEL_TOP) / SHORTCUT_ROW_STEP) * LIST_STEP
-    };
+    let row = (rect.top - 7.0) / SHORTCUT_ROW_STEP;
+    let y = row * SHORTCUT_PREVIEW_STEP;
     Rect::from_xywh(x, placement_button().bottom + CONTROL_GAP + y, rect.width(), rect.height())
 }
 fn shortcut_visibility_button(tile: Rect) -> Rect {
     button_rect(tile.right - BUTTON_SIZE, tile.top)
 }
-fn shortcut_positions(count: usize, clock_width: f32) -> (Vec<Rect>, usize) {
+fn shortcut_positions(count: usize, clock_width: f32) -> (Vec<Rect>, usize, f32) {
     let center = W as f32 / 2.0;
     let clock_left = center - clock_width / 2.0 - 8.0;
     let clock_right = center + clock_width / 2.0 + 8.0;
@@ -787,37 +788,28 @@ fn shortcut_positions(count: usize, clock_width: f32) -> (Vec<Rect>, usize) {
     }
     let header = count.min(slots.len());
     slots.truncate(header);
-    let overflow = count - header;
-    let gap = 8.0;
-    for index in 0..overflow {
-        let row = index / 9;
-        let col = index % 9;
-        let count = (overflow - row * 9).min(9);
-        let total = count as f32 * BUTTON_SIZE + count.saturating_sub(1) as f32 * gap;
-        slots.push(button_rect(
-            (W as f32 - total) / 2.0 + col as f32 * (BUTTON_SIZE + gap),
-            PANEL_TOP + row as f32 * SHORTCUT_ROW_STEP,
-        ));
+    const SLOTS_PER_ROW: usize = 8;
+    let extra = count - header;
+    for index in 0..extra {
+        let row = index / SLOTS_PER_ROW + 1;
+        let slot = index % SLOTS_PER_ROW;
+        let left = 52.0 + (slot / 2) as f32 * LIST_STEP;
+        let x = if slot % 2 == 0 { left } else { W as f32 - left - BUTTON_SIZE };
+        slots.push(button_rect(x, 7.0 + row as f32 * SHORTCUT_ROW_STEP));
     }
-    (slots, header)
+    (slots, header, extra.div_ceil(SLOTS_PER_ROW) as f32 * SHORTCUT_ROW_STEP)
 }
-fn shortcut_overflow_offset(layout: &[(quick_access::Shortcut, Rect)]) -> f32 {
-    layout
-        .iter()
-        .filter(|(_, rect)| rect.top >= PANEL_TOP)
-        .map(|(_, rect)| rect.top - PANEL_TOP + SHORTCUT_ROW_STEP)
-        .fold(0.0, f32::max)
-}
-const UTILITY_COLUMNS: usize =
-    ((RIGHT - LEFT + CONTROL_GAP) / (BUTTON_SIZE + CONTROL_GAP)) as usize;
 
-fn utility_positions(
-    visible: [bool; 10],
-    overflow_offset: f32,
-) -> Vec<(quick_access::Shortcut, Rect)> {
+fn ordered_shortcuts(
+    order: &[quick_access::Shortcut], shortcuts: quick_access::Shortcuts, notifications_enabled: bool,
+) -> Vec<quick_access::Shortcut> {
     use quick_access::Shortcut;
-    let mut result = Vec::new();
-    for (shortcut, show) in [
+    let visible = |shortcut| !shortcuts.hidden(shortcut)
+        && (shortcut != Shortcut::Notifications || notifications_enabled);
+    let mut actions: Vec<_> = order.iter().copied()
+        .filter(|&shortcut| shortcuts.has(shortcut) && visible(shortcut))
+        .collect();
+    actions.extend([
         Shortcut::Search,
         Shortcut::AudioDevices,
         Shortcut::Timer,
@@ -826,30 +818,18 @@ fn utility_positions(
         Shortcut::Claude,
         Shortcut::Clipboard,
         Shortcut::Files,
+        Shortcut::ScreenMirror,
         Shortcut::ScreenText,
         Shortcut::ScreenTranslate,
-    ]
-    .into_iter()
-    .zip(visible)
-    {
-        if show {
-            let index = result.len();
-            result.push((
-                shortcut,
-                button_rect(
-                    LEFT + (index % UTILITY_COLUMNS) as f32 * (BUTTON_SIZE + CONTROL_GAP),
-                    PANEL_TOP + overflow_offset + (index / UTILITY_COLUMNS) as f32 * SHORTCUT_ROW_STEP,
-                ),
-            ));
-        }
-    }
-    result
+    ].into_iter().filter(|&shortcut| !shortcuts.has(shortcut) && visible(shortcut)));
+    actions
 }
+
 fn header_message_width(rects: &[(quick_access::Shortcut, Rect)]) -> f32 {
     let center = W as f32 / 2.0;
     let mut left = LEFT;
     let mut right = settings_button().left;
-    for (_, rect) in rects.iter().filter(|(_, rect)| rect.top < 46.0) {
+    for (_, rect) in rects.iter().filter(|(_, rect)| rect.top < HEADER_HEIGHT) {
         if rect.right <= center {
             left = left.max(rect.right);
         } else if rect.left >= center {
@@ -877,6 +857,7 @@ fn shortcut_icon(shortcut: quick_access::Shortcut) -> Icon {
         quick_access::Shortcut::Claude => Icon::Claude,
         quick_access::Shortcut::Clipboard => Icon::Clipboard,
         quick_access::Shortcut::Files => Icon::Files,
+        quick_access::Shortcut::ScreenMirror => Icon::ScreenMirror,
     }
 }
 fn inline_window_buttons(row: Rect) -> (Rect, Rect) {
@@ -917,8 +898,11 @@ fn compact_file_chip(left: f32, width: f32, side: i32, music: f32) -> Rect {
 fn downloads_tab_button() -> Rect {
     trailing_button(RIGHT, PANEL_TOP, 0)
 }
-fn screen_mirror_button() -> Rect {
-    trailing_button(RIGHT, PANEL_TOP, 1)
+fn airplay_power_button() -> Rect {
+    trailing_button(RIGHT, PANEL_TOP, 0)
+}
+fn airplay_autostart_row() -> Rect {
+    Rect::from_xywh(LEFT, TOOLBAR_LIST_TOP + 48.0, RIGHT - LEFT, BUTTON_SIZE)
 }
 fn download_actions(row: Rect) -> (Rect, Rect) {
     (
@@ -952,6 +936,7 @@ fn quick_height(view: quick_access::Shortcut, sessions: usize) -> f32 {
         }
         quick_access::Shortcut::Timer => timer_value_rect().bottom + PANEL_BOTTOM_PAD,
         quick_access::Shortcut::ScreenTranslate => translation_buttons()[0].1.bottom + PANEL_BOTTOM_PAD,
+        quick_access::Shortcut::ScreenMirror => airplay_autostart_row().bottom + PANEL_BOTTOM_PAD,
         quick_access::Shortcut::Codex | quick_access::Shortcut::Claude => {
             assistant_row(1).bottom + PANEL_BOTTOM_PAD
         }
@@ -1351,6 +1336,9 @@ impl ButtonAnimations {
         )
     }
 }
+const SELECTED_BUTTON: [u8; 3] = [54, 60, 70];
+const SELECTED_BUTTON_HOVER: [u8; 3] = [69, 77, 90];
+
 fn begin_button(
     canvas: &skia_safe::Canvas,
     rect: Rect,
@@ -1367,17 +1355,12 @@ fn begin_button(
     canvas.translate((cx, cy));
     canvas.scale((scale, scale));
     canvas.translate((-cx, -cy));
-    let base = if muted {
-        [60.0, 60.0, 60.0]
-    } else {
-        [25.0, 27.0, 33.0]
+    let base = if muted { SELECTED_BUTTON } else { [25, 27, 33] };
+    let target = if muted { SELECTED_BUTTON_HOVER } else { [46, 52, 64] };
+    let channel = |i: usize| {
+        let start = f32::from(base[i]);
+        (start + (f32::from(target[i]) - start) * hover + 5.0 * press) as u8
     };
-    let target = if muted {
-        [78.0, 78.0, 78.0]
-    } else {
-        [46.0, 52.0, 64.0]
-    };
-    let channel = |i: usize| (base[i] + (target[i] - base[i]) * hover + 5.0 * press) as u8;
     rounded(
         canvas,
         rect,
@@ -1407,7 +1390,7 @@ fn begin_list_row(
         0.42 + 0.35 * hover
     };
     if opacity > 0.001 {
-        let (r, g, b) = if selected { (60, 60, 60) } else { (25, 27, 33) };
+        let [r, g, b] = if selected { SELECTED_BUTTON } else { [25, 27, 33] };
         rounded(
             canvas,
             rect,
@@ -1432,6 +1415,14 @@ fn keycap(
         matches!(icon, Icon::Muted),
         animations,
     );
+    animate_button_icon(canvas, rect, icon, alpha, animations);
+    canvas.restore();
+}
+
+fn animate_button_icon(
+    canvas: &skia_safe::Canvas, rect: Rect, icon: Icon, alpha: u8,
+    animations: &mut ButtonAnimations,
+) {
     let (previous, t) = animations.icon_transition(rect, icon);
     if let Some(old) = previous {
         if matches!(
@@ -1459,8 +1450,28 @@ fn keycap(
     } else {
         draw_button_icon(canvas, rect, icon, alpha, 1.0);
     }
+}
+
+fn draw_tray_button(
+    canvas: &skia_safe::Canvas, rect: Rect, icon: Icon, alpha: u8, hovered: bool,
+    animations: &mut ButtonAnimations,
+) {
+    let (hover, press) = animations.values(rect, hovered);
+    let emphasis = (hover + 0.6 * press).min(1.0);
+    if emphasis > 0.0 {
+        rounded(canvas, rect, 9.0, Color::from_argb(
+            (alpha as f32 * emphasis) as u8, 48, 48, 50,
+        ));
+    }
+    canvas.save();
+    let scale = 1.0 - 0.13 * press;
+    canvas.translate((rect.center_x(), rect.center_y()));
+    canvas.scale((scale, scale));
+    canvas.translate((-rect.center_x(), -rect.center_y()));
+    animate_button_icon(canvas, rect, icon, alpha, animations);
     canvas.restore();
 }
+
 fn draw_save_morph(canvas: &skia_safe::Canvas, rect: Rect, alpha: u8, t: f32) {
     let mut paint = Paint::default();
     paint.set_anti_alias(true);
@@ -1546,6 +1557,11 @@ fn draw_button_icon(canvas: &skia_safe::Canvas, rect: Rect, icon: Icon, alpha: u
         Icon::Close => {
             stroke(&[(-4.5, -4.5), (4.5, 4.5)]);
             stroke(&[(-4.5, 4.5), (4.5, -4.5)]);
+        }
+        Icon::Upgrade => {
+            stroke(&[(0.0, 4.0), (0.0, -6.0)]);
+            stroke(&[(-4.0, -2.0), (0.0, -6.0), (4.0, -2.0)]);
+            stroke(&[(-6.0, 3.0), (-6.0, 6.0), (6.0, 6.0), (6.0, 3.0)]);
         }
         Icon::Download => {
             stroke(&[(0.0, -7.0), (0.0, 2.0)]);
@@ -3082,12 +3098,14 @@ struct App {
     recent_downloads: Vec<std::path::PathBuf>,
     pending_downloads: std::collections::VecDeque<std::path::PathBuf>,
     downloads_view: bool,
-    mirror_view: bool,
     airplay: Option<airplay::Receiver>,
     mirror_observer: Option<airplay_window::Observer>,
     mirror_reveal: Option<airplay_window::Reveal>,
     airplay_error: Option<&'static str>,
+    airplay_check_at: Option<Instant>,
+    airplay_autostart: bool,
     compact_feedback: Option<CompactFeedback>,
+    updates: updates_ui::UpdateUi,
     download_banner_hit: Option<Rect>,
     download_presented: Option<(std::path::PathBuf, Instant)>,
     file_chip_hit: Option<Rect>,
@@ -3266,12 +3284,14 @@ impl App {
             recent_downloads: Vec::new(),
             pending_downloads: std::collections::VecDeque::new(),
             downloads_view: false,
-            mirror_view: false,
             airplay: None,
             mirror_observer: None,
             mirror_reveal: None,
             airplay_error: None,
+            airplay_check_at: None,
+            airplay_autostart: airplay::autostart_enabled(),
             compact_feedback: None,
+            updates: updates_ui::UpdateUi::default(),
             download_banner_hit: None,
             download_presented: None,
             file_chip_hit: None,
@@ -3305,37 +3325,13 @@ impl App {
         }
         self.window_page = 0;
     }
-    fn shortcut_layout(&self) -> Vec<(quick_access::Shortcut, Rect)> {
-        let shortcuts: Vec<_> = self.shortcut_order
-            .iter().copied()
-            .filter(|&s| {
-                self.shortcuts.has(s)
-                    && !self.shortcuts.hidden(s)
-                    && (s != quick_access::Shortcut::Notifications || self.notifications_enabled)
-            })
-            .collect();
+    fn shortcut_layout(&self) -> (Vec<(quick_access::Shortcut, Rect)>, f32) {
+        let shortcuts = ordered_shortcuts(
+            &self.shortcut_order, self.shortcuts, self.notifications_enabled,
+        );
         let clock_width = self.font.measure_str(current_clock_text(), None).0;
-        let (rects, _) = shortcut_positions(shortcuts.len(), clock_width);
-        shortcuts.into_iter().zip(rects).collect()
-    }
-    fn utility_layout(&self) -> Vec<(quick_access::Shortcut, Rect)> {
-        use quick_access::Shortcut;
-        let visible = |shortcut| !self.shortcuts.has(shortcut) && !self.shortcuts.hidden(shortcut);
-        utility_positions(
-            [
-                visible(Shortcut::Search),
-                visible(Shortcut::AudioDevices),
-                visible(Shortcut::Timer),
-                self.notifications_enabled && visible(Shortcut::Notifications),
-                visible(Shortcut::Codex),
-                visible(Shortcut::Claude),
-                visible(Shortcut::Clipboard),
-                visible(Shortcut::Files),
-                visible(Shortcut::ScreenText),
-                visible(Shortcut::ScreenTranslate),
-            ],
-            shortcut_overflow_offset(&self.shortcut_layout()),
-        )
+        let (rects, _, extra_rows_height) = shortcut_positions(shortcuts.len(), clock_width);
+        (shortcuts.into_iter().zip(rects).collect(), extra_rows_height)
     }
     fn clear_notification_banner(&mut self) {
         self.notification = None;
@@ -3496,9 +3492,10 @@ impl App {
     }
 
     fn stop_airplay(&mut self) {
-        self.airplay = None;
-        self.mirror_observer = None;
+        self.airplay_check_at = None;
         self.mirror_reveal = None;
+        self.mirror_observer = None;
+        self.airplay = None;
     }
 
     fn toggle_airplay(&mut self) {
@@ -3507,11 +3504,18 @@ impl App {
             self.airplay_error = None;
             return;
         }
-        match airplay::Receiver::start() {
+        self.start_airplay();
+    }
+
+    fn start_airplay(&mut self) {
+        let proxy = self.search_proxy.clone();
+        match airplay::Receiver::start(move || { let _ = proxy.send_event(()); }) {
             Ok(receiver) => {
-                self.mirror_observer =
-                    airplay_window::Observer::start(receiver.process_id(), self.search_proxy.clone());
+                self.mirror_observer = Some(
+                    airplay_window::Observer::start(receiver.process_id(), self.search_proxy.clone()),
+                );
                 self.airplay = Some(receiver);
+                self.airplay_check_at = Some(Instant::now());
                 self.airplay_error = None;
             }
             Err(error) => {
@@ -3524,13 +3528,48 @@ impl App {
         }
     }
 
+    fn poll_airplay(&mut self, now: Instant) {
+        const INTERVAL: Duration = Duration::from_millis(500);
+        if !self.airplay_check_at.is_some_and(|due| now >= due) {
+            return;
+        }
+        self.airplay_check_at = Some(now + INTERVAL);
+        self.update_airplay_state();
+        if let Some(observer) = &self.mirror_observer {
+            observer.recover_window();
+        }
+    }
+
+    fn update_airplay_state(&mut self) {
+        let Some(receiver) = self.airplay.as_mut() else { return; };
+        match receiver.poll() {
+            Ok(true) => self.kick(),
+            Ok(false) => {}
+            Err(message) => {
+                self.stop_airplay();
+                self.airplay_error = Some(message);
+                self.kick();
+            }
+        }
+    }
+
+    fn open_update(&mut self) {
+        self.close_codex_reply();
+        self.settings = false;
+        self.windows_view = false;
+        self.devices_view = false;
+        self.quick_view = None;
+        self.expanded = true;
+        self.updates.start();
+        self.kick();
+    }
+
     fn show_downloads(&mut self) {
         self.settings = false;
         self.windows_view = false;
         self.devices_view = false;
         self.quick_view = Some(quick_access::Shortcut::Files);
         self.downloads_view = true;
-        self.mirror_view = false;
         self.pending_downloads.clear();
         self.expanded = true;
         self.page = 0;
@@ -3604,11 +3643,10 @@ impl App {
     }
 
     fn activate_shortcut(&mut self, shortcut: quick_access::Shortcut) {
-        if shortcut == quick_access::Shortcut::Files {
-            self.downloads_view = false;
-            self.mirror_view = false;
-        }
         use quick_access::Shortcut;
+        if shortcut == Shortcut::Files {
+            self.downloads_view = false;
+        }
         match shortcut {
             Shortcut::Search | Shortcut::ScreenText => {
                 let mode = match shortcut {
@@ -3629,7 +3667,13 @@ impl App {
                     self.quick_view = Some(shortcut);
                 }
             }
-            quick_access::Shortcut::Codex => {
+            Shortcut::ScreenMirror => {
+                self.quick_view = Some(shortcut);
+                if self.airplay.is_none() {
+                    self.start_airplay();
+                }
+            }
+            Shortcut::Codex => {
                 if self.codex_pending_question.is_some() {
                     self.close_codex_reply();
                     self.codex_reply_id = Some(0);
@@ -3736,12 +3780,7 @@ impl App {
                 && self.quick_view.is_none(),
             windows_count: self.windows.len(),
             shortcut_offset: if self.quick_view.is_none() {
-                shortcut_overflow_offset(&self.shortcut_layout())
-            } else {
-                0.0
-            },
-            utility_offset: if self.quick_view.is_none() {
-                self.utility_layout().len().div_ceil(UTILITY_COLUMNS) as f32 * SHORTCUT_ROW_STEP
+                self.shortcut_layout().1
             } else {
                 0.0
             },
@@ -3890,6 +3929,10 @@ impl App {
         self.hover_dirty = false;
         let dt = elapsed.as_secs_f32().min(0.05);
         self.last = now;
+        self.updates.poll(now);
+        if self.updates.advance_preview(now) {
+            self.open_update();
+        }
         self.focus.update(now);
         if self.assistant_status_read.is_none_or(|last| now.saturating_duration_since(last) >= Duration::from_secs(1)) {
             self.assistant_tasks = assistant_status::read();
@@ -4501,10 +4544,11 @@ impl App {
         let focus_target = f32::from(u8::from(!self.expanded && focus_visible));
         self.focus_motion.step(focus_target, dt, 20.0, self.reduce);
 
-        let shortcut_layout = self.shortcut_layout();
-        let settings_overflow = shortcut_overflow_offset(&shortcut_layout);
+        let (shortcut_layout, extra_rows_height) = self.shortcut_layout();
         let height_target = if self.expanded {
-            if self.devices_view {
+            if self.updates.open {
+                self.updates.panel_height(&self.font)
+            } else if self.devices_view {
                 devices_height(
                     self.status.outputs.as_ref().map_or(0, Vec::len),
                     self.status.inputs.as_ref().map_or(0, Vec::len),
@@ -4513,7 +4557,7 @@ impl App {
             } else if self.windows_view {
                 window_view_height(self.windows.len())
             } else if self.settings {
-                settings_height(self.settings_placement_open, settings_overflow)
+                settings_height(self.settings_placement_open, extra_rows_height)
             } else if self.quick_view == Some(quick_access::Shortcut::Notifications) {
                 if self.codex_reply_id.is_some() {
                     self.codex_question
@@ -4525,8 +4569,6 @@ impl App {
                 }
             } else if self.quick_view == Some(quick_access::Shortcut::Clipboard) {
                 shelf_height(self.clipboard_history.lock().map(|h| h.entries.len()).unwrap_or(0))
-            } else if self.quick_view == Some(quick_access::Shortcut::Files) && self.mirror_view {
-                TOOLBAR_LIST_TOP + 56.0 + PANEL_BOTTOM_PAD
             } else if self.quick_view == Some(quick_access::Shortcut::Files) {
                 shelf_height(if self.downloads_view {
                     self.recent_downloads.len()
@@ -4661,6 +4703,11 @@ impl App {
         let master_level = self.level(&Drag::Master, self.status.volume.map(|v| v.0));
         let brightness_level = self.level(&Drag::Brightness, self.status.brightness);
         let preview = self.preview.as_ref();
+        let update_gate = (1.0 - progress).powi(2) * (1.0 - self.file_hover_visibility.value.clamp(0.0, 1.0));
+        let can_announce_update = !self.expanded && progress < 0.02 && self.notification.is_none()
+            && self.compact_feedback.is_none() && !self.file_hover && !self.focus.active();
+        let update_compact = self.updates.compact(now, update_gate, can_announce_update, self.reduce);
+        self.moving |= update_compact.moving | self.updates.step(now, dt, self.reduce);
         let compact_visible = !self.expanded && self.file_hover_visibility.value < 0.999;
         let gradient_active = (music_mode_target && compact_visible)
             || (music_mode_available && backdrop_target > 0.0);
@@ -4686,7 +4733,6 @@ impl App {
             let speed = if target > *current { 30.0 } else { 9.0 };
             *current += (target - *current) * (1.0 - (-speed * dt).exp());
         }
-        let utility_layout = self.utility_layout();
         self.buttons.begin_frame(dt, self.reduce);
         self.hover_regions.begin_frame(self.cursor);
         let gpu = self.gpu.as_mut().expect("GPU renderer");
@@ -4745,12 +4791,19 @@ impl App {
         let inline_clearance = 16.0 * (1.0 - self.lyrics_visibility.value.clamp(0.0, 1.0))
             * (right_file + f32::from(u8::from(title.ends_with('%')))) * focus_inline_media;
         let base_width = base_width + inline_clearance;
-        let (base_width, left, file_width, width) =
+        let (base_width, content_left, file_width, content_width) =
             island_geometry(base_width, file_reveal, self.file_side, download_side + focus_side);
-        let file_chip = compact_file_chip(left, file_width, self.file_side, music_strength);
+        let update_side = update_compact.side_width().min((content_left - 2.0).max(0.0));
+        let left = content_left - update_side;
+        let width = content_width + update_side;
+        let footer_height = update_compact.footer_height();
+        let update_footer = Rect::from_xywh(content_left + 12.0, height + 4.0, content_width - 24.0, update_compact.card_height());
+        let update_badge = Rect::from_xywh(left + 6.0, 7.0 + 8.0 * music_strength, 32.0, 32.0);
+        let height = (height + footer_height).min(HT as f32);
+        let file_chip = compact_file_chip(content_left, file_width, self.file_side, music_strength);
         self.file_chip_hit = (!self.expanded && !self.file_hover && file_target > 0.0
             && file_visibility > 0.8).then_some(file_chip);
-        let main_left = left + if self.file_side < 0 { file_width - base_width } else { 0.0 };
+        let main_left = content_left + if self.file_side < 0 { file_width - base_width } else { 0.0 };
         let music_shift = (main_left + base_width / 2.0 - W as f32 / 2.0) * music_strength;
         let rect = Rect::from_xywh(left, 0.0, width, height);
         let radius = (23.0 + 7.0 * progress + 4.0 * music_mix * (1.0 - progress))
@@ -5320,6 +5373,15 @@ impl App {
                 canvas.restore();
             }
         }
+        if update_compact.dock < 0.94 || update_side >= 38.0 {
+            self.updates.draw_compact(
+                canvas, &self.font, shape, update_footer, update_badge, update_compact,
+                !self.expanded && !self.file_hover && (update_side >= 38.0 || update_compact.dock < 0.12),
+                &mut self.hover_regions, &mut self.buttons,
+            );
+        } else {
+            self.updates.hit = None;
+        }
         if progress > 0.20 {
             let reveal = ((progress - 0.20) / 0.72).clamp(0.0, 1.0);
             let alpha = (255.0 * reveal * reveal * (3.0 - 2.0 * reveal)) as u8;
@@ -5331,7 +5393,12 @@ impl App {
             canvas.clip_rrect(shape, skia_safe::ClipOp::Intersect, true);
             canvas.translate((0.0, 8.0 * (1.0 - reveal)));
             let text_secondary = Color::from_argb(alpha, 165, 173, 188);
-            let header_button = if self.quick_view == Some(quick_access::Shortcut::Timer) {
+            let update_alpha = (f32::from(alpha) * smooth_unit(
+                ((LEFT - rect.left).min(rect.right - RIGHT) - 5.0) / 11.0,
+            )) as u8;
+            let header_button = if self.updates.open {
+                updates_ui::back_button()
+            } else if self.quick_view == Some(quick_access::Shortcut::Timer) {
                 button_rect(336.0, 7.0)
             } else if self.quick_view == Some(quick_access::Shortcut::Notifications)
                 && self.codex_reply_id.is_some()
@@ -5343,7 +5410,7 @@ impl App {
             keycap(
                 canvas,
                 header_button,
-                if self.settings {
+                if self.settings || self.updates.open {
                     Icon::Previous
                 } else if self.codex_reply_id.is_some()
                     && self.quick_view == Some(quick_access::Shortcut::Notifications)
@@ -5356,7 +5423,7 @@ impl App {
                 } else {
                     Icon::Settings
                 },
-                alpha,
+                if self.updates.open { update_alpha } else { alpha },
                 self.hover_regions.hit(header_button),
                 &mut self.buttons,
             );
@@ -5393,7 +5460,9 @@ impl App {
                     &mut self.buttons,
                 );
             }
-            if self.devices_view {
+            if self.updates.open {
+                self.updates.draw_panel(canvas, &body, &label, update_alpha, now, self.reduce, &mut self.hover_regions, &mut self.buttons);
+            } else if self.devices_view {
                 let rect = microphone_button();
                 let available = self.status.microphone_muted.is_some();
                 let muted = self.status.microphone_muted.unwrap_or(true);
@@ -5660,8 +5729,6 @@ impl App {
                             } else {
                                 "Текущий вопрос Codex"
                             }
-                        } else if view == Shortcut::Files && self.mirror_view {
-                            "Экран iPhone"
                         } else if view == Shortcut::Files && self.downloads_view {
                             "Загрузки"
                         } else {
@@ -5672,7 +5739,7 @@ impl App {
                         } else {
                             LEFT
                         },
-                        if view == Shortcut::Files
+                        if matches!(view, Shortcut::Files | Shortcut::ScreenMirror)
                             || (view == Shortcut::Notifications && self.codex_reply_id.is_none())
                         {
                             PANEL_TOP + 21.0
@@ -5683,15 +5750,9 @@ impl App {
                     );
                 }
                 if view == Shortcut::Files {
-                    let mirror = screen_mirror_button();
                     let tab = downloads_tab_button();
-                    let icons = if self.mirror_view {
-                        (Icon::Files, if self.airplay.is_some() { Icon::Close } else { Icon::Play })
-                    } else {
-                        (Icon::ScreenMirror, if self.downloads_view { Icon::Files } else { Icon::Download })
-                    };
-                    keycap(canvas, mirror, icons.0, alpha, self.hover_regions.hit(mirror), &mut self.buttons);
-                    keycap(canvas, tab, icons.1, alpha, self.hover_regions.hit(tab), &mut self.buttons);
+                    let icon = if self.downloads_view { Icon::Files } else { Icon::Download };
+                    keycap(canvas, tab, icon, alpha, self.hover_regions.hit(tab), &mut self.buttons);
                 }
                 match view {
                     Shortcut::ScreenTranslate => {
@@ -5704,16 +5765,40 @@ impl App {
                             canvas.restore();
                         }
                     }
-                    Shortcut::Files if self.mirror_view => {
-                        if let Some(receiver) = &self.airplay {
-                            draw_label(canvas, &body, "Повтор экрана → Window Island",
-                                LEFT, TOOLBAR_LIST_TOP + 16.0, Color::from_argb(alpha, 235, 238, 245));
-                            draw_label(canvas, &body, &format!("Код {}", receiver.pin()),
-                                LEFT, TOOLBAR_LIST_TOP + 39.0, text_secondary);
+                    Shortcut::ScreenMirror => {
+                        let power = airplay_power_button();
+                        let icon = if self.airplay.is_some() { Icon::Close } else { Icon::Play };
+                        keycap(canvas, power, icon, alpha, self.hover_regions.hit(power), &mut self.buttons);
+                        if let Some(receiver) = self.airplay.as_ref().filter(|receiver| receiver.ready()) {
+                            let connected = self.mirror_observer.as_ref()
+                                .is_some_and(airplay_window::Observer::showing_video);
+                            let primary = Color::from_argb(alpha, 235, 238, 245);
+                            if connected {
+                                draw_label(canvas, &body, "Экран подключён", LEFT, TOOLBAR_LIST_TOP + 21.0, primary);
+                            } else {
+                                draw_label(canvas, &body, "Window Island", LEFT, TOOLBAR_LIST_TOP + 15.0, primary);
+                                draw_label(canvas, &label, "На iPhone → Повтор экрана",
+                                    LEFT, TOOLBAR_LIST_TOP + 34.0, text_secondary);
+                                let pin = Rect::from_xywh(RIGHT - 73.0, TOOLBAR_LIST_TOP + 1.0, 73.0, 36.0);
+                                rounded(canvas, pin, 10.0, Color::from_argb(alpha, 25, 27, 33));
+                                let digits = format!("{:04}", receiver.pin());
+                                let width = self.font.measure_str(&digits, None).0;
+                                draw_label(canvas, &self.font, &digits, pin.center_x() - width / 2.0,
+                                    pin.top + 24.0, primary);
+                            }
                         } else {
-                            draw_label(canvas, &body, self.airplay_error.unwrap_or("AirPlay выключен"),
-                                LEFT, TOOLBAR_LIST_TOP + 21.0, text_secondary);
+                            let status = if self.airplay.is_some() {
+                                "Запуск AirPlay…"
+                            } else {
+                                self.airplay_error.unwrap_or("AirPlay выключен")
+                            };
+                            draw_label(canvas, &body, status, LEFT, TOOLBAR_LIST_TOP + 21.0, text_secondary);
                         }
+                        let row = airplay_autostart_row();
+                        draw_label(canvas, &label, "Запускать с островком", row.left, row.top + 21.0, text_secondary);
+                        keycap(canvas, trailing_button(row.right, row.top, 0),
+                            if self.airplay_autostart { Icon::Check } else { Icon::Minus }, alpha,
+                            self.hover_regions.hit(row), &mut self.buttons);
                     }
                     Shortcut::Clipboard | Shortcut::Files => {
                         let labels: Vec<String> = if view == Shortcut::Clipboard {
@@ -6347,7 +6432,7 @@ impl App {
             } else if self.settings {
                 draw_settings_group(canvas, music_settings_bounds(), alpha);
                 draw_settings_group(canvas, system_settings_bounds(), alpha);
-                draw_settings_group(canvas, placement_settings_bounds(self.settings_placement_open, settings_overflow), alpha);
+                draw_settings_group(canvas, placement_settings_bounds(self.settings_placement_open, extra_rows_height), alpha);
                 let primary = Color::from_argb(alpha, 235, 238, 245);
                 let button = account_button();
                 let spotify_left = SETTINGS_LABEL_LEFT;
@@ -6451,7 +6536,7 @@ impl App {
                 draw_label(
                     canvas,
                     &body,
-                    "Кнопки сверху",
+                    "Размещение",
                     SETTINGS_LABEL_LEFT,
                     placement.top + 21.0,
                     primary,
@@ -6475,52 +6560,66 @@ impl App {
                     preview_font.set_size(15.0);
                     let clock_width = preview_font.measure_str(&clock, None).0;
                     let header = shortcut_preview_rect(settings_button());
-                    let preview = Rect::from_xywh(LEFT + SETTINGS_INSET, header.top - 3.0,
-                        RIGHT - LEFT - 2.0 * SETTINGS_INSET, BUTTON_SIZE + 6.0);
+                    let rows = extra_rows_height / SHORTCUT_ROW_STEP;
+                    let preview = Rect::from_xywh(LEFT, header.top - 3.0,
+                        RIGHT - LEFT, BUTTON_SIZE + 6.0 + rows * SHORTCUT_PREVIEW_STEP);
                     rounded(canvas, preview, 12.0, Color::from_argb(alpha, 6, 6, 6));
                     draw_label(canvas, &preview_font, &clock, (W as f32 - clock_width) / 2.0, header.top + 21.0, primary);
-                    draw_button_icon(canvas, shortcut_preview_rect(settings_button()), Icon::Settings, alpha, 1.0);
+                    draw_button_icon(canvas, header, Icon::Settings, alpha, 1.0);
                     for &(shortcut, rect) in &shortcut_layout {
                         let rect = shortcut_preview_rect(rect);
-                        begin_button(canvas, rect, alpha, self.hover_regions.hit(rect),
-                            self.reorder_selected == Some(shortcut), &mut self.buttons);
-                        draw_button_icon(canvas, rect, shortcut_icon(shortcut), alpha, 1.0);
-                        canvas.restore();
+                        if self.shortcuts.has(shortcut) {
+                            begin_button(canvas, rect, alpha, self.hover_regions.hit(rect),
+                                self.reorder_selected == Some(shortcut), &mut self.buttons);
+                            draw_button_icon(canvas, rect, shortcut_icon(shortcut), alpha, 1.0);
+                            canvas.restore();
+                        } else {
+                            draw_tray_button(canvas, rect, shortcut_icon(shortcut), alpha - alpha / 3,
+                                self.hover_regions.hit(rect), &mut self.buttons);
+                        }
                     }
                     for (index, shortcut) in quick_access::Shortcut::ALL.into_iter().enumerate() {
-                        let tile = shortcut_setting_row(index, settings_overflow);
+                        let tile = shortcut_setting_row(index, extra_rows_height);
                         let selected = self.shortcuts.has(shortcut);
                         let eye = shortcut_visibility_button(tile);
-                        begin_button(
-                            canvas,
-                            tile,
-                            alpha,
+                        let hidden = self.shortcuts.hidden(shortcut);
+                        begin_list_row(
+                            canvas, tile, alpha,
                             self.hover_regions.hit(tile) && !self.hover_regions.hit(eye),
-                            selected,
-                            &mut self.buttons,
+                            false, &mut self.buttons,
                         );
-                        let name = fit_label(&label, shortcut.label(), tile.width() - 78.0);
+                        let name = match shortcut {
+                            quick_access::Shortcut::AudioDevices => "Аудио",
+                            quick_access::Shortcut::ScreenText => "Распознать",
+                            quick_access::Shortcut::ScreenTranslate => "Перевод",
+                            _ => shortcut.label(),
+                        };
+                        let item_alpha = if hidden { alpha / 2 } else { alpha };
+                        let name = fit_label(&label, name, tile.width() - 86.0);
+                        let leading = Rect::from_xywh(tile.left, tile.top, 24.0, tile.height());
+                        draw_button_icon(canvas, leading, shortcut_icon(shortcut), item_alpha, 0.80);
                         draw_label(
                             canvas,
                             &label,
                             &name,
-                            tile.left + 10.0,
+                            leading.right,
                             tile.top + 21.0,
-                            Color::from_argb(alpha, 235, 238, 245),
+                            Color::from_argb(item_alpha, 235, 238, 245),
                         );
                         let icon_rect =
-                            Rect::from_xywh(tile.right - 62.0, tile.top, 30.0, tile.height());
+                            Rect::from_xywh(eye.left - 24.0, tile.top, 24.0, tile.height());
                         let icon = if selected { Icon::Check } else { Icon::Plus };
+                        let pin_alpha = if selected { item_alpha } else { item_alpha / 2 };
                         let (old, t) = self.buttons.icon_transition(icon_rect, icon);
                         if old.is_some() {
                             draw_save_morph(
                                 canvas,
                                 icon_rect,
-                                alpha,
+                                pin_alpha,
                                 if selected { t } else { 1.0 - t },
                             );
                         } else {
-                            draw_button_icon(canvas, icon_rect, icon, alpha, 1.0);
+                            draw_button_icon(canvas, icon_rect, icon, pin_alpha, 0.85);
                         }
                         canvas.restore();
                         let icon = if self.shortcuts.hidden(shortcut) {
@@ -6551,21 +6650,15 @@ impl App {
                     }
                 }
             } else {
-                for &(shortcut, rect) in shortcut_layout.iter().chain(utility_layout.iter()) {
-                    keycap(
-                        canvas,
-                        rect,
-                        if shortcut == quick_access::Shortcut::ScreenTranslate
-                            && screen_translation::live_active()
-                        {
-                            Icon::Close
-                        } else {
-                            shortcut_icon(shortcut)
-                        },
-                        alpha,
-                        self.hover_regions.hit(rect),
-                        &mut self.buttons,
-                    );
+                for &(shortcut, rect) in &shortcut_layout {
+                    let icon = if shortcut == quick_access::Shortcut::ScreenTranslate
+                        && screen_translation::live_active()
+                    {
+                        Icon::Close
+                    } else {
+                        shortcut_icon(shortcut)
+                    };
+                    keycap(canvas, rect, icon, alpha, self.hover_regions.hit(rect), &mut self.buttons);
                     let pending = match shortcut {
                         quick_access::Shortcut::Codex => {
                             self.codex_pending_question.is_some() || self.codex_pending_approval
@@ -6923,6 +7016,9 @@ impl App {
         }
         // Start background services after the first frame has been presented.
         if let Some(proxy) = self.startup_proxy.take() {
+            if !self.updates.is_preview() {
+                self.updates.service = Some(updates::Service::start(proxy.clone()));
+            }
             let (status_rx, commands) = system_status::start(Some(proxy.clone()));
             let (media_rx, media_tx) = media::start(Some(proxy.clone()));
             let (notification_tx, notification_rx, notification_commands) =
@@ -6942,6 +7038,11 @@ impl App {
             self.media_rx = media_rx;
             self.media_tx = media_tx;
             self.meter = Some(audio_meter::Meter::start());
+            if self.airplay_autostart && self.airplay.is_none()
+                && !self.shortcuts.hidden(quick_access::Shortcut::ScreenMirror)
+            {
+                self.start_airplay();
+            }
         }
     }
 }
@@ -6989,6 +7090,9 @@ impl ApplicationHandler for App {
         self.window.as_ref().unwrap().request_redraw();
     }
     fn user_event(&mut self, _: &ActiveEventLoop, _: ()) {
+        if self.airplay.as_ref().is_some_and(|receiver| !receiver.ready()) {
+            self.update_airplay_state();
+        }
         if let Some(window) = &self.window {
             window.request_redraw();
         }
@@ -7055,7 +7159,7 @@ impl ApplicationHandler for App {
                 }
                 if self.drag.is_some() {
                     self.set_drag_value(false);
-                } else if (self.expanded || self.download_banner_hit.is_some())
+                } else if (self.expanded || self.download_banner_hit.is_some() || self.updates.hit.is_some())
                     && self.hover_regions.changed(previous, self.cursor)
                 {
                     self.hover_dirty = true;
@@ -7075,6 +7179,7 @@ impl ApplicationHandler for App {
             }
             WindowEvent::MouseWheel { delta, .. }
                 if self.expanded
+                    && !self.updates.open
                     && !self.settings
                     && !self.windows_view
                     && !self.devices_view
@@ -7141,6 +7246,22 @@ impl ApplicationHandler for App {
                 button: MouseButton::Left,
                 ..
             } => {
+                if !self.expanded && self.updates.hit.is_some_and(|rect| contains(rect, self.cursor)) {
+                    self.open_update();
+                    return;
+                }
+                if self.expanded && self.updates.open {
+                    if self.opening.value >= 0.92 {
+                        self.buttons.press(self.cursor);
+                        if self.cursor.1 < HEADER_HEIGHT as f64 {
+                            self.updates.close();
+                        } else {
+                            self.updates.click_panel(self.cursor, &self.font);
+                        }
+                        self.kick();
+                    }
+                    return;
+                }
                 if !self.expanded && self.focus_hit.is_some_and(|rect| contains(rect, self.cursor)) {
                     self.expanded = true;
                     self.activate_shortcut(quick_access::Shortcut::Notifications);
@@ -7181,24 +7302,17 @@ impl ApplicationHandler for App {
                 }
                 self.buttons.press(self.cursor);
                 let y = self.cursor.1 as f32;
-                let shortcut = if self.expanded
-                    && self.opening.value >= 0.92
-                    && !self.settings
-                    && !self.windows_view
-                    && !self.devices_view
-                    && self.quick_view.is_none()
+                let shortcut = if self.expanded && self.opening.value >= 0.92
+                    && !self.settings && !self.windows_view && !self.devices_view && self.quick_view.is_none()
                 {
-                    self.shortcut_layout()
-                        .into_iter()
-                        .chain(self.utility_layout())
-                        .find_map(|(shortcut, rect)| {
-                            contains(rect, self.cursor).then_some(shortcut)
-                        })
+                    self.shortcut_layout().0.into_iter().find_map(|(shortcut, rect)| {
+                        contains(rect, self.cursor).then_some(shortcut)
+                    })
                 } else {
                     None
                 };
-                if y < 46.0 && shortcut.is_some() {
-                    self.activate_shortcut(shortcut.unwrap());
+                if let Some(shortcut) = shortcut {
+                    self.activate_shortcut(shortcut);
                 } else if y < 46.0
                     && self.expanded
                     && self.opening.value >= 0.92
@@ -7302,7 +7416,7 @@ impl ApplicationHandler for App {
                     }
                     self.finish_drag();
                     self.kick();
-                } else if y < 46.0 || !self.expanded {
+                } else if y < HEADER_HEIGHT || !self.expanded {
                     self.expanded = !self.expanded;
                     if !self.expanded {
                         self.close_codex_reply();
@@ -7401,8 +7515,7 @@ impl ApplicationHandler for App {
                             }
                         }
                     } else if self.settings {
-                        let settings_shortcuts = self.shortcut_layout();
-                        let settings_overflow = shortcut_overflow_offset(&settings_shortcuts);
+                        let (settings_shortcuts, extra_rows_height) = self.shortcut_layout();
                         if contains(notifications_setting_row(), self.cursor) {
                             let enabled = !self.notifications_enabled;
                             if quick_access::set_notifications_enabled(enabled) {
@@ -7480,7 +7593,10 @@ impl ApplicationHandler for App {
                             .find_map(|(shortcut, rect)| (self.settings_placement_open
                                 && contains(shortcut_preview_rect(rect), self.cursor)).then_some(shortcut))
                         {
-                            if let Some(first) = self.reorder_selected.take() {
+                            if !self.shortcuts.has(shortcut) {
+                                self.reorder_selected = None;
+                                self.shortcuts.toggle(shortcut);
+                            } else if let Some(first) = self.reorder_selected.take() {
                                 if first != shortcut {
                                     let mut order = self.shortcut_order.clone();
                                     if let (Some(a), Some(b)) = (order.iter().position(|&s| s == first),
@@ -7496,7 +7612,7 @@ impl ApplicationHandler for App {
                             .enumerate()
                             .find_map(|(index, shortcut)| {
                                 (self.settings_placement_open
-                                    && contains(shortcut_setting_row(index, settings_overflow), self.cursor))
+                                    && contains(shortcut_setting_row(index, extra_rows_height), self.cursor))
                                 .then_some(shortcut)
                             })
                         {
@@ -7506,7 +7622,7 @@ impl ApplicationHandler for App {
                                     .iter()
                                     .position(|&item| item == shortcut)
                                     .unwrap(),
-                                settings_overflow,
+                                extra_rows_height,
                             );
                             if contains(shortcut_visibility_button(tile), self.cursor) {
                                 let changed = self.shortcuts.toggle_hidden(shortcut);
@@ -7516,11 +7632,10 @@ impl ApplicationHandler for App {
                                     if !enabled { if let Ok(mut history) = self.clipboard_history.lock() { history.entries.clear(); } }
                                 }
                                 if changed
-                                    && shortcut == quick_access::Shortcut::Files
+                                    && shortcut == quick_access::Shortcut::ScreenMirror
                                     && self.shortcuts.hidden(shortcut)
                                 {
                                     self.stop_airplay();
-                                    self.mirror_view = false;
                                 }
                                 if changed
                                     && shortcut == quick_access::Shortcut::Claude
@@ -7572,17 +7687,19 @@ impl ApplicationHandler for App {
                                     );
                                 }
                             }
-                            Shortcut::Files if self.mirror_view => {
-                                if contains(screen_mirror_button(), self.cursor) {
-                                    self.mirror_view = false;
-                                } else if contains(downloads_tab_button(), self.cursor) {
+                            Shortcut::ScreenMirror => {
+                                if contains(airplay_power_button(), self.cursor) {
                                     self.toggle_airplay();
-                                }
-                            }
-                            Shortcut::Files if contains(screen_mirror_button(), self.cursor) => {
-                                self.mirror_view = true;
-                                if self.airplay.is_none() {
-                                    self.toggle_airplay();
+                                } else if contains(airplay_autostart_row(), self.cursor) {
+                                    let enabled = !self.airplay_autostart;
+                                    if airplay::set_autostart(enabled).is_ok() {
+                                        self.airplay_autostart = enabled;
+                                        if enabled && self.airplay.is_none() {
+                                            self.start_airplay();
+                                        }
+                                    } else {
+                                        self.search_status = Some(("Не удалось сохранить настройку AirPlay".into(), Instant::now()));
+                                    }
                                 }
                             }
                             Shortcut::Files if contains(downloads_tab_button(), self.cursor) => {
@@ -7910,8 +8027,6 @@ impl ApplicationHandler for App {
                             }
                             _ => {}
                         }
-                    } else if let Some(shortcut) = shortcut {
-                        self.activate_shortcut(shortcut);
                     } else if panel.inline_windows && y >= panel.content_height() {
                         if panel.windows_count > 2 && y >= panel.inline_windows_footer() {
                             let (previous, next) = page_buttons(panel.inline_windows_footer());
@@ -8037,7 +8152,6 @@ impl ApplicationHandler for App {
                     self.settings = false; self.windows_view = false; self.devices_view = false;
                     self.quick_view = Some(quick_access::Shortcut::Files);
                     self.downloads_view = false;
-                    self.mirror_view = false;
                     self.expanded = true; self.page = 0;
                 }
                 self.buttons.release();
@@ -8127,6 +8241,8 @@ impl ApplicationHandler for App {
                     && self.codex_reply_id.is_some()
                 {
                     self.close_codex_reply();
+                } else if self.updates.open {
+                    self.updates.close();
                 } else if self.settings
                     || self.windows_view
                     || self.devices_view
@@ -8167,11 +8283,11 @@ impl ApplicationHandler for App {
             // A covered window may not receive a redraw until its z-order is restored.
             keep_island_above_normal_windows(self.hwnd);
             self.last_visibility_check = Some(now);
-            if self.airplay.as_mut().is_some_and(|receiver| !receiver.running()) {
-                self.stop_airplay();
-                self.airplay_error = Some("Приёмник AirPlay остановился");
-                self.kick();
-            }
+        }
+        self.poll_airplay(now);
+        if self.updates.restart_if_ready(now) {
+            el.exit();
+            return;
         }
         if let Some(w) = &self.window {
             let order_deadline = self.last_visibility_check.unwrap_or(now) + interval;
@@ -8217,7 +8333,12 @@ impl ApplicationHandler for App {
                 // A deferred paint must not keep the event loop waiting on a past deadline.
                 deadline = now + delay;
             }
-            el.set_control_flow(ControlFlow::WaitUntil(deadline.min(order_deadline)));
+            let deadline = deadline.min(order_deadline);
+            let deadline = self.updates.deadline().filter(|due| *due > now)
+                .map_or(deadline, |due| deadline.min(due));
+            el.set_control_flow(ControlFlow::WaitUntil(
+                self.airplay_check_at.map_or(deadline, |due| deadline.min(due)),
+            ));
         }
     }
 }
@@ -8274,7 +8395,22 @@ fn main() {
         return;
     }
     let mut args = std::env::args().skip(1);
-    if args.next().as_deref() == Some("--renderer-restart")
+    let command = args.next();
+    if command.as_deref() == Some("--apply-release") {
+        if let Some((id, pid)) = args.next().zip(args.next().and_then(|value| value.parse::<u32>().ok())) {
+            if let Err(error) = updates::apply_release(&id, pid) {
+                log_island_exit(&error.to_string(), None);
+            }
+        }
+        return;
+    }
+    let notice = match command.as_deref() {
+        Some("--updated" | "--update-failed") => args.next().and_then(|id| {
+            updates::take_notice(&id, command.as_deref() == Some("--updated"))
+        }),
+        _ => None,
+    };
+    if matches!(command.as_deref(), Some("--renderer-restart" | "--preview-update-notes"))
         && !args.next().and_then(|pid| pid.parse::<u32>().ok())
             .is_some_and(wait_for_previous_instance)
     {
@@ -8287,6 +8423,15 @@ fn main() {
     }));
     let el = EventLoop::<()>::with_user_event().build().unwrap();
     let mut app = App::new(el.create_proxy());
+    if let Some(notice) = notice {
+        app.updates.restore(notice);
+        app.expanded = true;
+    } else if command.as_deref() == Some("--preview-update") {
+        app.updates.enable_preview();
+    } else if command.as_deref() == Some("--preview-update-notes") {
+        app.updates.restore(updates::ResultNotice::Installed(updates::Release::preview()));
+        app.expanded = true;
+    }
     el.run_app(&mut app).unwrap();
 }
 
@@ -8533,11 +8678,8 @@ mod layout_tests {
     #[test]
     fn download_actions_fit_the_existing_file_panel() {
         let tab = downloads_tab_button();
-        let mirror = screen_mirror_button();
         assert!(tab.top > settings_button().bottom);
         assert_eq!(shelf_row(0).top - tab.bottom, CONTROL_GAP);
-        assert_eq!(mirror.top, tab.top);
-        assert!(mirror.left >= LEFT && mirror.right < tab.left);
         for index in 0..4 {
             let row = shelf_row(index);
             let (open, reveal) = download_actions(row);
@@ -8545,6 +8687,21 @@ mod layout_tests {
             assert_eq!(reveal.bottom, row.bottom);
             assert!(open.right < reveal.left && reveal.right == row.right);
         }
+    }
+
+    #[test]
+    fn screen_mirror_has_an_independent_utility_button_and_panel() {
+        use quick_access::Shortcut;
+        let entries = ordered_shortcuts(&Shortcut::ALL, quick_access::Shortcuts::benchmark(0), true);
+        assert!(entries.contains(&Shortcut::ScreenMirror));
+        assert!(entries.contains(&Shortcut::Files));
+        let power = airplay_power_button();
+        let height = quick_height(Shortcut::ScreenMirror, 0);
+        assert!(power.top > settings_button().bottom);
+        let autostart = airplay_autostart_row();
+        assert!(autostart.top > TOOLBAR_LIST_TOP + 37.0);
+        assert_eq!(height, autostart.bottom + PANEL_BOTTOM_PAD);
+        assert!(height < shelf_height(4));
     }
 
     #[test]
@@ -9163,7 +9320,6 @@ mod layout_tests {
                                 inline_windows: true,
                                 windows_count,
                                 shortcut_offset: 44.0,
-                                utility_offset: 0.0,
                             };
                             assert!(panel.height() < HT as f32);
                             assert!(panel.base() >= PANEL_TOP + BUTTON_SIZE);
@@ -9369,7 +9525,7 @@ mod layout_tests {
             let right = shortcut_setting_row(row * 2 + 1, 0.0);
             assert_eq!(left.top, right.top);
             assert_eq!(right.left - left.right, 8.0);
-            assert_eq!(shortcut_setting_row((row + 1) * 2, 0.0).top - left.bottom, CONTROL_GAP);
+            assert_eq!(shortcut_setting_row((row + 1) * 2, 0.0).top - left.bottom, PLACEMENT_ROW_GAP);
         }
         let [(_, light, _), (_, gpu, _)] = renderer_buttons();
         let restart = renderer_restart_button();
@@ -9393,15 +9549,14 @@ mod layout_tests {
         assert_eq!(settings_height(false, 0.0), placement_button().bottom + SETTINGS_GROUP_PAD + PANEL_BOTTOM_PAD);
         for count in 0..=quick_access::Shortcut::ALL.len() {
             for clock_width in [56.0, 155.0, 220.0] {
-                let (buttons, _) = shortcut_positions(count, clock_width);
-                let overflow = buttons.iter().filter(|rect| rect.top >= PANEL_TOP)
-                    .map(|rect| rect.top - PANEL_TOP + SHORTCUT_ROW_STEP).fold(0.0, f32::max);
-                let grid = shortcut_setting_row(0, overflow);
-                for rect in buttons.into_iter().chain([settings_button()]).map(shortcut_preview_rect) {
+                let (buttons, _, offset) = shortcut_positions(count, clock_width);
+                let grid = shortcut_setting_row(0, offset);
+                let settings = settings_button();
+                for rect in buttons.into_iter().chain([settings]).map(shortcut_preview_rect) {
                     assert!(rect.left >= LEFT && rect.right <= RIGHT);
                     assert!(rect.bottom + CONTROL_GAP <= grid.top);
                 }
-                assert!(settings_height(true, overflow) < HT as f32);
+                assert!(settings_height(true, offset) < HT as f32);
             }
         }
     }
@@ -9410,7 +9565,7 @@ mod layout_tests {
     fn quick_access_controls_fit_all_combinations() {
         for clock_width in [48.0, 100.0, 160.0, 220.0] {
             for count in 0..=quick_access::Shortcut::ALL.len() {
-                let (rects, header) = shortcut_positions(count, clock_width);
+                let (rects, header, offset) = shortcut_positions(count, clock_width);
                 assert_eq!(rects.len(), count);
                 let clock_left = W as f32 / 2.0 - clock_width / 2.0;
                 let clock_right = W as f32 / 2.0 + clock_width / 2.0;
@@ -9432,8 +9587,8 @@ mod layout_tests {
                         assert!(rect.left >= 52.0 && rect.right <= 388.0);
                         assert!(rect.right <= clock_left - 8.0 || rect.left >= clock_right + 8.0);
                     } else {
-                        assert!(rect.left >= LEFT && rect.right <= RIGHT);
-                        assert!(rect.top == PANEL_TOP || rect.top == PANEL_TOP + 44.0);
+                        assert!(rect.top >= HEADER_HEIGHT && rect.bottom < PANEL_TOP + offset);
+                        assert!(rect.right <= 204.0 || rect.left >= 276.0);
                     }
                     for previous in &rects[..i] {
                         assert!(
@@ -9455,50 +9610,69 @@ mod layout_tests {
             }
         }
         for count in 0..=8 {
-            let (rects, header) = shortcut_positions(count, 56.0);
+            let (rects, header, _) = shortcut_positions(count, 56.0);
             let left = rects[..header].iter().filter(|r| r.right <= W as f32 / 2.0).count();
             let right = rects[..header].iter().filter(|r| r.left >= W as f32 / 2.0).count();
             assert!(left.abs_diff(right) <= 1, "unbalanced at {count} buttons: {left}/{right}");
         }
-        let (header_rects, header) = shortcut_positions(9, 56.0);
+        let (header_rects, header, offset) = shortcut_positions(9, 56.0);
         assert_eq!(header, 7);
         assert_eq!(header_rects[..header].iter().filter(|r| r.right <= W as f32 / 2.0).count(), 4);
         assert_eq!(header_rects[..header].iter().filter(|r| r.left >= W as f32 / 2.0).count(), 3);
-        assert_eq!(header_rects[7].top, PANEL_TOP);
+        assert_eq!(offset, SHORTCUT_ROW_STEP);
+        assert!(header_rects[7].top > header_rects[0].bottom);
+        assert_eq!(header_rects[7].left, header_rects[0].left);
+        assert_eq!(header_rects[8].right, settings_button().right);
         let settings = settings_button();
-        assert_eq!(settings.top, 7.0);
+        assert_eq!(settings.top, header_rects[0].top);
         for rect in &header_rects {
             assert!(settings.right <= rect.left || settings.left >= rect.right
                 || settings.bottom <= rect.top || settings.top >= rect.bottom);
         }
-        let (outer, _) = shortcut_positions(2, 56.0);
+        let (outer, _, _) = shortcut_positions(2, 56.0);
         assert_eq!(outer[0].left, 52.0);
         assert_eq!(outer[1].left, 356.0);
-        let (rects, _) = shortcut_positions(9, 100.0);
+        let (rects, _, _) = shortcut_positions(9, 100.0);
         let layout: Vec<_> = quick_access::Shortcut::ALL.into_iter().zip(rects).collect();
         let message_width = header_message_width(&layout);
         let center = W as f32 / 2.0;
-        for (_, rect) in layout.iter().filter(|(_, rect)| rect.top < 46.0) {
+        for (_, rect) in layout.iter().filter(|(_, rect)| rect.top < HEADER_HEIGHT) {
             assert!(
                 rect.right <= center - message_width / 2.0
                     || rect.left >= center + message_width / 2.0
             );
         }
-        for mask in 0u16..1024 {
-            let visible = std::array::from_fn(|i| (mask & (1 << i)) != 0);
-            for overflow in [0.0, 44.0, 88.0] {
-                let utility = utility_positions(visible, overflow);
-                assert_eq!(utility.len(), mask.count_ones() as usize);
-                for (index, (_, rect)) in utility.iter().enumerate() {
-                    assert_eq!(rect.top, PANEL_TOP + overflow + (index / UTILITY_COLUMNS) as f32 * SHORTCUT_ROW_STEP);
-                    assert_eq!(rect.left, LEFT + (index % UTILITY_COLUMNS) as f32 * (BUTTON_SIZE + CONTROL_GAP));
-                    assert!(rect.right <= RIGHT);
-                    if index % UTILITY_COLUMNS > 0 {
-                        assert_eq!(rect.left - utility[index - 1].1.right, 8.0);
+        for count in 0..=quick_access::Shortcut::ALL.len() {
+            let (rects, header, _) = shortcut_positions(count, 56.0);
+            let settings = settings_button();
+            let (beside_clock, below_clock) = rects.split_at(header);
+            assert_eq!(header, count.min(7));
+            assert!(beside_clock.iter().all(|rect| rect.top == settings.top));
+            for row in below_clock.chunk_by(|a, b| a.top == b.top) {
+                assert_eq!(row[0].left, 52.0);
+                assert!(row.len() <= 8 && row[0].top >= settings.bottom + SECTION_GAP);
+                for pair in row.chunks_exact(2) {
+                    assert_eq!(pair[0].left + pair[1].right, W as f32);
+                }
+                for group in [row.iter().step_by(2), row[1..].iter().step_by(2)] {
+                    for (before, after) in group.clone().zip(group.skip(1)) {
+                        assert_eq!((after.left - before.left).abs(), LIST_STEP);
                     }
                 }
             }
         }
+        let (with_overflow, header, offset) = shortcut_positions(8, 56.0);
+        let (without_overflow, _, _) = shortcut_positions(7, 56.0);
+        assert_eq!(header, 7);
+        assert_eq!(offset, SHORTCUT_ROW_STEP);
+        assert_eq!(with_overflow[header].top, settings_button().top + SHORTCUT_ROW_STEP);
+        assert_eq!(&with_overflow[..header], without_overflow.as_slice());
+        let mask = quick_access::Shortcut::ScreenMirror.mask();
+        let ordered = ordered_shortcuts(
+            &quick_access::Shortcut::ALL, quick_access::Shortcuts::benchmark(mask), true,
+        );
+        assert_eq!(ordered[0], quick_access::Shortcut::ScreenMirror);
+        assert_eq!(ordered.iter().filter(|&&shortcut| shortcut == ordered[0]).count(), 1);
         for n in [0, 1, 4, 5, 20] {
             assert!(quick_height(quick_access::Shortcut::Mixer, n) < HT as f32);
         }
@@ -9526,7 +9700,6 @@ mod layout_tests {
                     inline_windows: false,
                     windows_count: 0,
                     shortcut_offset: 0.0,
-                    utility_offset: 0.0,
                 };
                 for index in 0..sessions.min(PAGE_SIZE) {
                     let top = panel.row(index);
