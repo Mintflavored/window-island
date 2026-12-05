@@ -64,7 +64,7 @@ impl Shortcut {
             Self::Files => "Файлы",
             Self::ScreenText => "Текст с экрана",
             Self::ScreenTranslate => "Перевод с фото",
-            Self::ScreenMirror => "Экран iPhone",
+            Self::ScreenMirror => "AirPlay",
         }
     }
 }

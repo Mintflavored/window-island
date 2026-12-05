@@ -10,7 +10,7 @@ use std::{
     },
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::mpsc,
+    sync::{mpsc, Arc, atomic::{AtomicBool, Ordering}},
     thread,
     time::{Duration, Instant},
 };
@@ -30,6 +30,7 @@ use windows::{
 };
 
 const NAME: &str = "Window Island";
+const FALLBACK_NAME: &str = "Window Island Receiver";
 const PORT: u16 = 39080;
 const BACKEND_VERSION: &str = "0.3.0";
 
@@ -63,9 +64,7 @@ impl Receiver {
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "LocalAppData"))?
             .join("WindowIsland")
             .join("AirPlay");
-        let interface = fs::read_to_string(root.join("interface-ip.txt"))
-            .ok()
-            .and_then(|value| value.trim().parse::<Ipv4Addr>().ok());
+        let interface = Adapter::load(&root);
         let backend = env::current_exe()
             .ok()
             .and_then(|path| path.parent().map(|directory| directory.join("AirPlay")))
@@ -73,12 +72,12 @@ impl Receiver {
             .filter(|path| path.join("uxplay.exe").is_file())
             .unwrap_or_else(|| root.join(BACKEND_VERSION).join("backend"));
         // Keep the built-in announcement distinct from the explicitly chosen NIC.
-        let name = if interface.is_some() { "Window Island Receiver" } else { NAME };
+        let name = if interface.is_some() { FALLBACK_NAME } else { NAME };
         Self::start_backend(&backend, &root.join("receiver"), name, PORT, interface, wake)
     }
 
     fn start_backend(
-        backend: &Path, state: &Path, name: &str, port: u16, interface: Option<Ipv4Addr>,
+        backend: &Path, state: &Path, name: &str, port: u16, interface: Option<Adapter>,
         wake: impl FnOnce() + Send + 'static,
     ) -> io::Result<Self> {
         let executable = backend.join("uxplay.exe");
@@ -162,6 +161,14 @@ impl Receiver {
         self.pin
     }
 
+    pub fn discovery_name(&self) -> &'static str {
+        if self.discovery.configured && !self.discovery.published.load(Ordering::Acquire) {
+            FALLBACK_NAME
+        } else {
+            NAME
+        }
+    }
+
     pub fn ready(&self) -> bool {
         self.ready
     }
@@ -212,18 +219,60 @@ fn receiver_job() -> io::Result<OwnedHandle> {
 
 // Check the local RTSP service before displaying the pairing code. On an
 // explicitly selected adapter also publish UxPlay's records on that interface.
+struct Adapter {
+    name: Option<String>,
+    address: Ipv4Addr,
+    legacy_name_path: Option<PathBuf>,
+}
+
+impl Adapter {
+    fn load(root: &Path) -> Option<Self> {
+        let address = fs::read_to_string(root.join("interface-ip.txt")).ok()?.trim().parse().ok()?;
+        let name = fs::read_to_string(root.join("interface-name.txt")).ok()
+            .map(|name| name.trim_start_matches('\u{feff}').trim().to_owned()).filter(|name| !name.is_empty());
+        Some(Self { legacy_name_path: name.is_none().then(|| root.join("interface-name.txt")), name, address })
+    }
+
+    fn resolve(&mut self, interfaces: &[if_addrs::Interface]) -> Option<Ipv4Addr> {
+        let current = interfaces.iter().filter_map(|interface| {
+            let IpAddr::V4(ip) = interface.ip() else { return None; };
+            (interface.is_oper_up() && !interface.is_p2p && ip.is_private())
+                .then_some((interface.name.as_str(), ip))
+        });
+        let (name, ip) = self.choose(current)?;
+        if self.name.is_none() {
+            self.name = Some(name.to_owned());
+            if let Some(path) = self.legacy_name_path.take() {
+                let _ = fs::write(path, name);
+            }
+        }
+        Some(ip)
+    }
+
+    fn choose<'a>(&self, candidates: impl Iterator<Item = (&'a str, Ipv4Addr)>) -> Option<(&'a str, Ipv4Addr)> {
+        candidates.filter(|(name, ip)| {
+            self.name.as_ref().map_or(*ip == self.address, |selected| name.eq_ignore_ascii_case(selected))
+        }).min_by_key(|(_, ip)| (*ip != self.address, *ip))
+    }
+}
+
 struct Discovery {
     stop: mpsc::Sender<()>,
     ready: mpsc::Receiver<bool>,
+    configured: bool,
+    published: Arc<AtomicBool>,
 }
 
 impl Discovery {
     fn start(
-        interface: Option<Ipv4Addr>, info_port: u16, learn_identity: Option<PathBuf>,
+        interface: Option<Adapter>, info_port: u16, learn_identity: Option<PathBuf>,
         wake: impl FnOnce() + Send + 'static,
     ) -> Self {
         let (stop, stopped) = mpsc::channel();
         let (report, ready) = mpsc::channel();
+        let configured = interface.is_some();
+        let published = Arc::new(AtomicBool::new(false));
+        let network_status = Arc::clone(&published);
         thread::spawn(move || {
             let started = Instant::now();
             let deadline = started + Duration::from_secs(20);
@@ -236,8 +285,8 @@ impl Discovery {
                     }
                     if report.send(true).is_ok() {
                         wake();
-                        if let Some(address) = interface {
-                            let _ = advertise(address, info_port, &device_id, &info, stopped);
+                        if let Some(adapter) = interface {
+                            maintain_advertisement(adapter, info_port, &device_id, &info, stopped, &network_status);
                         }
                     }
                     return;
@@ -256,7 +305,7 @@ impl Discovery {
                 }
             }
         });
-        Self { stop, ready }
+        Self { stop, ready, configured, published }
     }
 }
 
@@ -332,13 +381,51 @@ fn txt_properties(mut raw: &[u8]) -> Option<HashMap<String, String>> {
     (!props.is_empty()).then_some(props)
 }
 
+fn maintain_advertisement(
+    mut adapter: Adapter, port: u16, device_id: &str, info: &plist::Dictionary,
+    stopped: mpsc::Receiver<()>, published: &AtomicBool,
+) {
+    let mut active = None;
+    loop {
+        if let Ok(interfaces) = if_addrs::get_if_addrs() {
+            let address = adapter.resolve(&interfaces);
+            if active.as_ref().map(|(ip, _)| *ip) != address {
+                active = None;
+                published.store(false, Ordering::Release);
+                if let Some(ip) = address {
+                    if let Ok(services) = advertise(ip, port, device_id, info) {
+                        active = Some((ip, services));
+                        published.store(true, Ordering::Release);
+                    }
+                }
+            }
+        }
+        if stopped.recv_timeout(Duration::from_secs(3)) != Err(mpsc::RecvTimeoutError::Timeout) {
+            break;
+        }
+    }
+}
+
+struct Advertisement {
+    daemon: mdns_sd::ServiceDaemon,
+    registered: Vec<String>,
+}
+
+impl Drop for Advertisement {
+    fn drop(&mut self) {
+        for name in &self.registered {
+            let _ = self.daemon.unregister(name);
+        }
+        let _ = self.daemon.shutdown();
+    }
+}
+
 fn advertise(
     ip: Ipv4Addr,
     port: u16,
     device_id: &str,
     info: &plist::Dictionary,
-    stopped: mpsc::Receiver<()>,
-) -> io::Result<()> {
+) -> io::Result<Advertisement> {
     use mdns_sd::{IfKind, ServiceDaemon, ServiceInfo};
     let host: String = env::var("COMPUTERNAME")
         .unwrap_or_else(|_| "window-island".into())
@@ -366,27 +453,32 @@ fn advertise(
         );
     }
     let daemon = ServiceDaemon::new().map_err(io::Error::other)?;
-    let mut registered = Vec::new();
-    let result = (|| -> mdns_sd::Result<()> {
-        daemon.disable_interface(IfKind::All)?;
-        daemon.enable_interface(IfKind::Addr(IpAddr::V4(ip)))?;
-        for service in services {
-            let name = service.get_fullname().to_owned();
-            daemon.register(service)?;
-            registered.push(name);
-        }
-        let _ = stopped.recv();
-        Ok(())
-    })();
-    for name in registered {
-        let _ = daemon.unregister(&name);
+    let mut advertisement = Advertisement { daemon, registered: Vec::new() };
+    advertisement.daemon.disable_interface(IfKind::All).map_err(io::Error::other)?;
+    advertisement.daemon.enable_interface(IfKind::Addr(IpAddr::V4(ip))).map_err(io::Error::other)?;
+    for service in services {
+        let name = service.get_fullname().to_owned();
+        advertisement.daemon.register(service).map_err(io::Error::other)?;
+        advertisement.registered.push(name);
     }
-    let _ = daemon.shutdown();
-    result.map_err(io::Error::other)
+    Ok(advertisement)
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn discovery_prefers_the_saved_address_and_stays_on_the_selected_adapter() {
+        let old = Ipv4Addr::new(192, 168, 1, 21);
+        let new = Ipv4Addr::new(192, 168, 1, 30);
+        let mut adapter = Adapter { name: None, address: old, legacy_name_path: None };
+        assert_eq!(adapter.choose([("Ethernet", new)].into_iter()), None);
+        assert_eq!(adapter.choose([("Wi-Fi", old)].into_iter()), Some(("Wi-Fi", old)));
+        adapter.name = Some("Wi-Fi".into());
+        assert_eq!(adapter.choose([("VPN", old), ("wi-fi", new)].into_iter()), Some(("wi-fi", new)));
+        assert_eq!(adapter.choose([("wi-fi", new), ("wi-fi", old)].into_iter()), Some(("wi-fi", old)));
+    }
 
     #[test]
     #[ignore = "requires the installed UxPlay runtime and free test ports 39180–39182"]

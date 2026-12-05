@@ -2197,11 +2197,12 @@ dependencies = [
 
 [[package]]
 name = "window-island"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "base64 0.22.1",
  "futures",
  "getrandom 0.3.4",
+ "if-addrs",
  "mdns-sd",
  "plist",
  "raw-window-handle",

@@ -5776,8 +5776,8 @@ impl App {
                             if connected {
                                 draw_label(canvas, &body, "Экран подключён", LEFT, TOOLBAR_LIST_TOP + 21.0, primary);
                             } else {
-                                draw_label(canvas, &body, "Window Island", LEFT, TOOLBAR_LIST_TOP + 15.0, primary);
-                                draw_label(canvas, &label, "На iPhone → Повтор экрана",
+                                draw_label(canvas, &body, receiver.discovery_name(), LEFT, TOOLBAR_LIST_TOP + 15.0, primary);
+                                draw_label(canvas, &label, "iPhone или iPad → Повтор экрана",
                                     LEFT, TOOLBAR_LIST_TOP + 34.0, text_secondary);
                                 let pin = Rect::from_xywh(RIGHT - 73.0, TOOLBAR_LIST_TOP + 1.0, 73.0, 36.0);
                                 rounded(canvas, pin, 10.0, Color::from_argb(alpha, 25, 27, 33));

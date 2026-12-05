@@ -138,6 +138,7 @@ if (Test-Path -LiteralPath $island -PathType Leaf) {
     }
 }
 New-Item -ItemType Directory -Path $homeFolder -Force | Out-Null
+Set-Content -LiteralPath (Join-Path $homeFolder 'interface-name.txt') -Value $InterfaceAlias -Encoding utf8
 Set-Content -LiteralPath (Join-Path $homeFolder 'interface-ip.txt') -Value $LocalAddress.IPAddressToString -Encoding ascii
 Write-Output 'AirPlay firewall rules are scoped to the selected home subnet.'
 

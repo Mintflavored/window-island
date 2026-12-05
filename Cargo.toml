@@ -1,6 +1,6 @@
 [package]
 name = "window-island"
-version = "0.3.1"
+version = "0.3.2"
 edition = "2021"
 license = "MIT"
 autobins = false
@@ -12,6 +12,7 @@ winit = { version = "0.30.12", default-features = false, features = ["rwh_06"] }
 skia-safe = { version = "0.90.0", features = ["d3d"] }
 raw-window-handle = "0.6"
 mdns-sd = { version = "0.22", default-features = false }
+if-addrs = "0.15"
 plist = "1"
 futures = "0.3"
 ureq = { version = "2.12", features = ["json"] }
