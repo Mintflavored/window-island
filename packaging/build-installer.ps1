@@ -74,7 +74,9 @@ try {
     [IO.File]::WriteAllText($notices, ($parts -join ($newline + $newline)))
 
     $airplay = & (Join-Path $PSScriptRoot 'stage-airplay.ps1')
-    & $CompilerPath "/DAppVersion=$version" "/DAppExecutable=$exe" "/DNotices=$notices" "/DRuntimeDir=$runtime" "/DAirPlayPayload=$airplay" "/O$OutputDir" (Join-Path $PSScriptRoot 'window-island.iss')
+    $firewallScript = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'configure-airplay-firewall.ps1'))
+    $encodedFirewallScript = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($firewallScript))
+    & $CompilerPath "/DAirPlayFirewallScript=$encodedFirewallScript" "/DAppVersion=$version" "/DAppExecutable=$exe" "/DNotices=$notices" "/DRuntimeDir=$runtime" "/DAirPlayPayload=$airplay" "/O$OutputDir" (Join-Path $PSScriptRoot 'window-island.iss')
     if ($LASTEXITCODE -ne 0) { throw "Inno Setup failed ($LASTEXITCODE)." }
 
     $setup = Join-Path $OutputDir "WindowIsland-Setup-$version-x64.exe"

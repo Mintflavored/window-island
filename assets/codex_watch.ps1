@@ -18,6 +18,18 @@ $last = ''
 $missing = 0
 while ($true) {
     try { $owner = [System.Diagnostics.Process]::GetProcessById($parentId); if ($owner.HasExited) { break } } catch { break }
+    # HiddenFeatures bits 11 (Codex) and 19 (assistant hub).
+    $hidden = Get-ItemPropertyValue -LiteralPath 'HKCU:\Software\WindowIsland' -Name 'HiddenFeatures' -ErrorAction SilentlyContinue
+    if ([int]$hidden -band ((1 -shl 11) -bor (1 -shl 19))) {
+        if ($last) {
+            [Console]::WriteLine('null')
+            [Console]::Out.Flush()
+            $last = ''
+        }
+        $missing = 0
+        Start-Sleep -Milliseconds 1000
+        continue
+    }
     $value = $null
     try {
         $apps = @(Get-Process -Name ChatGPT -ErrorAction SilentlyContinue | Where-Object {

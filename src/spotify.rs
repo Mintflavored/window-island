@@ -267,7 +267,7 @@ extern "system" {
 extern "system" {
     fn LocalFree(memory: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
 }
-fn protect_data(data: &[u8], encrypt: bool) -> Result<Vec<u8>, ()> {
+pub(crate) fn protect_data(data: &[u8], encrypt: bool) -> Result<Vec<u8>, ()> {
     let size = u32::try_from(data.len()).map_err(|_| ())?;
     let input = DataBlob {
         size,

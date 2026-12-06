@@ -226,15 +226,23 @@ pub(super) fn run(proxy: &EventLoopProxy<()>, sender: &Sender<Event>) -> Result<
         CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
     }
     let _apartment = Apartment;
-    let watcher = unsafe { Watcher::new()? };
+    let mut watcher = None;
     let empty = (None, false, false);
     let mut last = empty.clone();
     let mut missing = 0;
     loop {
-        let current = codex_window()
-            .and_then(|window| unsafe { watcher.observe(window).ok() })
-            .unwrap_or_else(|| empty.clone());
-        if current == empty && last != empty {
+        let enabled = crate::quick_access::codex_observation_enabled();
+        let current = if enabled {
+            if watcher.is_none() {
+                watcher = Some(unsafe { Watcher::new()? });
+            }
+            codex_window()
+                .and_then(|window| unsafe { watcher.as_ref()?.observe(window).ok() })
+                .unwrap_or_else(|| empty.clone())
+        } else {
+            empty.clone()
+        };
+        if enabled && current == empty && last != empty {
             missing += 1;
             if missing < 3 {
                 std::thread::sleep(Duration::from_secs(1));

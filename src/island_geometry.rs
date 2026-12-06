@@ -115,16 +115,16 @@ impl IslandShape {
         dx * dx + dy * dy <= r * r
     }
 
-    pub fn window_region(self) -> WindowRegion {
+    pub fn window_region(self, has_lyric_mask: bool) -> WindowRegion {
         // The rasterized Windows region leaves a little room for Skia's
         // antialiasing. Hit testing uses the exact floating-point contour.
-        const PAD: i32 = 2;
+        let pad = if has_lyric_mask { 4 } else { 2 };
         WindowRegion {
-            left: self.left.floor() as i32 - PAD,
-            top: -PAD,
-            right: self.right.ceil() as i32 + PAD,
-            bottom: self.height.ceil() as i32 + PAD,
-            diameter: (self.radius * 2.0).ceil() as i32 + 2 * PAD,
+            left: self.left.floor() as i32 - pad,
+            top: -pad,
+            right: self.right.ceil() as i32 + pad,
+            bottom: self.height.ceil() as i32 + pad,
+            diameter: (self.radius * 2.0).ceil() as i32 + 2 * pad,
         }
     }
 

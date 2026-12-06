@@ -1,5 +1,8 @@
 #![windows_subsystem = "windows"]
 mod airplay;
+mod discord;
+mod discord_local;
+mod music_light_show;
 mod airplay_window;
 mod updates;
 mod updates_ui;
@@ -281,7 +284,7 @@ fn is_windows_input_host(executable: &str, title: &str) -> bool {
         || title.eq_ignore_ascii_case("Окно ввода Windows")
         || title.eq_ignore_ascii_case("Windows Input Experience")
 }
-fn is_input_window(hwnd: H, title: &str) -> bool {
+fn window_executable(hwnd: H) -> String {
     let mut pid = 0;
     unsafe {
         GetWindowThreadProcessId(hwnd, &mut pid);
@@ -298,7 +301,10 @@ fn is_input_window(hwnd: H, title: &str) -> bool {
             CloseHandle(process);
         }
     }
-    is_windows_input_host(&executable, title)
+    executable
+}
+fn is_input_window(hwnd: H, title: &str) -> bool {
+    is_windows_input_host(&window_executable(hwnd), title)
 }
 fn list_windows(island: H) -> Vec<H> {
     struct Context {
@@ -399,6 +405,33 @@ fn current_clock_text() -> String {
         format!("{:02}:{:02}", time.hour, time.minute)
     }
 }
+
+struct ClockDisplay {
+    text: String,
+    width: f32,
+    sampled_at: Instant,
+}
+
+impl ClockDisplay {
+    fn new(font: &Font, now: Instant) -> Self {
+        let text = current_clock_text();
+        let width = font.measure_str(&text, None).0;
+        Self { text, width, sampled_at: now }
+    }
+
+    fn refresh(&mut self, font: &Font, now: Instant) {
+        if now.duration_since(self.sampled_at) < Duration::from_secs(1) {
+            return;
+        }
+        self.sampled_at = now;
+        let text = current_clock_text();
+        if self.text != text {
+            self.width = font.measure_str(&text, None).0;
+            self.text = text;
+        }
+    }
+}
+
 const W: i32 = 480;
 const HT: i32 = 840;
 const PAGE_SIZE: usize = 4;
@@ -509,6 +542,17 @@ impl Panel {
         }
     }
 }
+fn mask_lyric_capsule(canvas: &skia_safe::Canvas, shape: RRect) {
+    // Apply coverage once after the background, gradient and lyrics have been composed.
+    let mut outside = skia_safe::Path::new();
+    outside.add_rrect(shape, None);
+    outside.set_fill_type(skia_safe::PathFillType::InverseWinding);
+    let mut mask = Paint::default();
+    mask.set_anti_alias(true);
+    mask.set_blend_mode(skia_safe::BlendMode::DstOut);
+    canvas.draw_path(&outside, &mask);
+}
+
 fn rounded(canvas: &skia_safe::Canvas, rect: Rect, radius: f32, color: Color) {
     let mut paint = Paint::default();
     paint.set_anti_alias(true);
@@ -542,9 +586,14 @@ enum Icon {
     ScreenText,
     ScreenTranslate,
     ScreenMirror,
+    Discord,
+    Headphones,
+    HeadphonesOff,
     AudioDevices,
     Notifications,
     NotificationsOff,
+    Assistants,
+    ChatGpt,
     Codex,
     Claude,
     Send,
@@ -555,6 +604,7 @@ enum Icon {
     OpenExternal,
     Eye,
     EyeOff,
+    More,
     Hourglass,
     Timer,
     Minus,
@@ -639,6 +689,7 @@ const SETTINGS_GROUP_GAP: f32 = SECTION_GAP;
 const SETTINGS_INSET: f32 = 8.0;
 const SETTINGS_ROW_STEP: f32 = BUTTON_SIZE + 6.0;
 const PLACEMENT_ROW_GAP: f32 = 4.0;
+const PLACEMENT_ROW_HEIGHT: f32 = 28.0;
 const SHORTCUT_PREVIEW_STEP: f32 = BUTTON_SIZE + PLACEMENT_ROW_GAP;
 const SETTINGS_NEXT_GROUP: f32 = BUTTON_SIZE + SETTINGS_GROUP_PAD * 2.0 + SETTINGS_GROUP_GAP;
 const SETTINGS_RIGHT: f32 = RIGHT - SETTINGS_INSET;
@@ -725,8 +776,8 @@ fn shortcut_setting_row(index: usize, overflow: f32) -> Rect {
     let x = LEFT + SETTINGS_INSET + (index % 2) as f32 * (width + gap);
     let preview_rows = 1.0 + overflow / SHORTCUT_ROW_STEP;
     let y = placement_button().bottom + 2.0 * CONTROL_GAP + (preview_rows - 1.0) * SHORTCUT_PREVIEW_STEP + BUTTON_SIZE
-        + (index / 2) as f32 * (BUTTON_SIZE + PLACEMENT_ROW_GAP);
-    Rect::from_xywh(x, y, width, BUTTON_SIZE)
+        + (index / 2) as f32 * (PLACEMENT_ROW_HEIGHT + PLACEMENT_ROW_GAP);
+    Rect::from_xywh(x, y, width, PLACEMENT_ROW_HEIGHT)
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AssistantRequestRoute {
@@ -767,8 +818,12 @@ fn shortcut_preview_rect(rect: Rect) -> Rect {
     let y = row * SHORTCUT_PREVIEW_STEP;
     Rect::from_xywh(x, placement_button().bottom + CONTROL_GAP + y, rect.width(), rect.height())
 }
+fn shortcut_quick_button(tile: Rect) -> Rect {
+    let eye = shortcut_visibility_button(tile);
+    Rect::from_xywh(eye.left - 24.0, tile.top, 24.0, tile.height())
+}
 fn shortcut_visibility_button(tile: Rect) -> Rect {
-    button_rect(tile.right - BUTTON_SIZE, tile.top)
+    Rect::from_xywh(tile.right - BUTTON_SIZE, tile.top, BUTTON_SIZE, tile.height())
 }
 fn shortcut_positions(count: usize, clock_width: f32) -> (Vec<Rect>, usize, f32) {
     let center = W as f32 / 2.0;
@@ -800,28 +855,40 @@ fn shortcut_positions(count: usize, clock_width: f32) -> (Vec<Rect>, usize, f32)
     (slots, header, extra.div_ceil(SLOTS_PER_ROW) as f32 * SHORTCUT_ROW_STEP)
 }
 
+fn more_tools_button(base_height: f32) -> Rect {
+    trailing_button(RIGHT, base_height - PANEL_BOTTOM_PAD + CONTROL_GAP, 0)
+}
+fn more_tool_row(base_height: f32, index: usize) -> Rect {
+    const COLUMNS: usize = 8;
+    let x = LEFT + (index % COLUMNS) as f32 * LIST_STEP;
+    let y = more_tools_button(base_height).bottom + CONTROL_GAP + (index / COLUMNS) as f32 * LIST_STEP;
+    button_rect(x, y)
+}
+fn more_tools_height(base: f32, count: usize, open: bool) -> f32 {
+    if count == 0 {
+        return base;
+    }
+    let bottom = if open { more_tool_row(base, count - 1).bottom } else { more_tools_button(base).bottom };
+    bottom + PANEL_BOTTOM_PAD
+}
+fn secondary_shortcuts(shortcuts: quick_access::Shortcuts, notifications: bool) -> Vec<quick_access::Shortcut> {
+    use quick_access::Shortcut;
+    Shortcut::DEFAULT_QUICK.into_iter().filter(|&shortcut| {
+        !shortcuts.hidden(shortcut) && !shortcuts.in_quick_access(shortcut)
+            && (shortcut != Shortcut::Notifications || notifications)
+    }).collect()
+}
 fn ordered_shortcuts(
     order: &[quick_access::Shortcut], shortcuts: quick_access::Shortcuts, notifications_enabled: bool,
 ) -> Vec<quick_access::Shortcut> {
     use quick_access::Shortcut;
-    let visible = |shortcut| !shortcuts.hidden(shortcut)
+    let visible = |shortcut| !shortcuts.hidden(shortcut) && shortcuts.in_quick_access(shortcut)
         && (shortcut != Shortcut::Notifications || notifications_enabled);
     let mut actions: Vec<_> = order.iter().copied()
         .filter(|&shortcut| shortcuts.has(shortcut) && visible(shortcut))
         .collect();
-    actions.extend([
-        Shortcut::Search,
-        Shortcut::AudioDevices,
-        Shortcut::Timer,
-        Shortcut::Notifications,
-        Shortcut::Codex,
-        Shortcut::Claude,
-        Shortcut::Clipboard,
-        Shortcut::Files,
-        Shortcut::ScreenMirror,
-        Shortcut::ScreenText,
-        Shortcut::ScreenTranslate,
-    ].into_iter().filter(|&shortcut| !shortcuts.has(shortcut) && visible(shortcut)));
+    actions.extend(Shortcut::DEFAULT_QUICK.into_iter()
+        .filter(|&shortcut| !shortcuts.has(shortcut) && visible(shortcut)));
     actions
 }
 
@@ -853,11 +920,13 @@ fn shortcut_icon(shortcut: quick_access::Shortcut) -> Icon {
         quick_access::Shortcut::AudioDevices => Icon::AudioDevices,
         quick_access::Shortcut::Timer => Icon::Timer,
         quick_access::Shortcut::Notifications => Icon::Notifications,
+        quick_access::Shortcut::Assistants => Icon::Assistants,
         quick_access::Shortcut::Codex => Icon::Codex,
         quick_access::Shortcut::Claude => Icon::Claude,
         quick_access::Shortcut::Clipboard => Icon::Clipboard,
         quick_access::Shortcut::Files => Icon::Files,
         quick_access::Shortcut::ScreenMirror => Icon::ScreenMirror,
+        quick_access::Shortcut::Discord => Icon::Discord,
     }
 }
 fn inline_window_buttons(row: Rect) -> (Rect, Rect) {
@@ -910,6 +979,63 @@ fn download_actions(row: Rect) -> (Rect, Rect) {
         trailing_button(row.right, row.top, 0),
     )
 }
+const DISCORD_ROW_HEIGHT: f32 = 26.0;
+const DISCORD_ROW_GAP: f32 = 4.0;
+
+fn discord_row(index: usize) -> Rect {
+    let y = PANEL_TOP + BUTTON_SIZE + CONTROL_GAP
+        + index as f32 * (DISCORD_ROW_HEIGHT + DISCORD_ROW_GAP);
+    Rect::from_xywh(LEFT, y, RIGHT - LEFT, DISCORD_ROW_HEIGHT)
+}
+
+fn discord_row_button(right: f32, top: f32, index: usize) -> Rect {
+    let x = right - DISCORD_ROW_HEIGHT - index as f32 * (DISCORD_ROW_HEIGHT + DISCORD_ROW_GAP);
+    Rect::from_xywh(x, top, DISCORD_ROW_HEIGHT, DISCORD_ROW_HEIGHT)
+}
+
+fn discord_page_buttons() -> (Rect, Rect) {
+    let top = discord_row(PAGE_SIZE - 1).bottom + DISCORD_ROW_GAP;
+    (discord_row_button(RIGHT, top, 1), discord_row_button(RIGHT, top, 0))
+}
+
+fn discord_height(count: usize) -> f32 {
+    let bottom = match count {
+        0 => PANEL_TOP + BUTTON_SIZE,
+        1..=PAGE_SIZE => discord_row(count - 1).bottom,
+        _ => discord_page_buttons().1.bottom,
+    };
+    bottom + PANEL_BOTTOM_PAD
+}
+
+fn discord_call_title(bot_available: bool) -> Rect {
+    let first = if bot_available { PAGE_SIZE } else { PAGE_SIZE - 1 };
+    let right = trailing_button(RIGHT, PANEL_TOP, first).left - CONTROL_GAP;
+    Rect::from_xywh(LEFT, PANEL_TOP, right - LEFT, BUTTON_SIZE)
+}
+
+fn discord_elapsed(text: &str) -> Option<String> {
+    let mut total = 0u32;
+    let mut found = false;
+    for part in text.split(',') {
+        let mut words = part.split_whitespace();
+        let value = words.next()?.parse::<u32>().ok()?;
+        let unit = words.next()?;
+        let factor = match unit {
+            "день" | "дня" | "дней" | "day" | "days" => 86_400,
+            "час" | "часа" | "часов" | "hour" | "hours" => 3_600,
+            "минута" | "минуты" | "минут" | "minute" | "minutes" => 60,
+            "секунда" | "секунды" | "секунд" | "second" | "seconds" => 1,
+            _ => return None,
+        };
+        total = total.checked_add(value.checked_mul(factor)?)?;
+        found = true;
+    }
+    found.then(|| if total >= 3600 {
+        format!("{}:{:02}:{:02}", total / 3_600, (total / 60) % 60, total % 60)
+    } else {
+        format!("{:02}:{:02}", total / 60, total % 60)
+    })
+}
 fn shelf_row(index: usize) -> Rect {
     Rect::from_xywh(LEFT, TOOLBAR_LIST_TOP + index as f32 * LIST_STEP, RIGHT - LEFT, BUTTON_SIZE)
 }
@@ -937,9 +1063,7 @@ fn quick_height(view: quick_access::Shortcut, sessions: usize) -> f32 {
         quick_access::Shortcut::Timer => timer_value_rect().bottom + PANEL_BOTTOM_PAD,
         quick_access::Shortcut::ScreenTranslate => translation_buttons()[0].1.bottom + PANEL_BOTTOM_PAD,
         quick_access::Shortcut::ScreenMirror => airplay_autostart_row().bottom + PANEL_BOTTOM_PAD,
-        quick_access::Shortcut::Codex | quick_access::Shortcut::Claude => {
-            assistant_row(1).bottom + PANEL_BOTTOM_PAD
-        }
+        quick_access::Shortcut::Assistants => assistant_row(sessions.clamp(1, 2) - 1).bottom + PANEL_BOTTOM_PAD,
         quick_access::Shortcut::Clipboard | quick_access::Shortcut::Files => PANEL_TOP + 230.0,
         _ => 174.0,
     }
@@ -1154,6 +1278,10 @@ fn compact_focus_bounds(
 }
 fn assistant_row(index: usize) -> Rect {
     Rect::from_xywh(LEFT, PANEL_TOP + 32.0 + index as f32 * (36.0 + CONTROL_GAP), RIGHT - LEFT, 36.0)
+}
+fn assistant_open_button(row: Rect) -> Rect {
+    let size = 28.0;
+    Rect::from_xywh(row.right - size - 6.0, row.center_y() - size / 2.0, size, size)
 }
 fn assistant_status_rgb(state: assistant_status::State) -> [u8; 3] {
     use assistant_status::State;
@@ -1585,14 +1713,22 @@ fn draw_button_icon(canvas: &skia_safe::Canvas, rect: Rect, icon: Icon, alpha: u
             stroke(&[(-2.5, -4.5), (-2.5, -7.0), (2.5, -7.0), (2.5, -4.5)]);
             stroke(&[(-5.0, -1.5), (-4.3, 6.0), (4.3, 6.0), (5.0, -1.5)]);
         }
-        Icon::Codex => draw_codex_mark(canvas, (cx, cy), 0.9, &paint),
-        Icon::Claude => {
+        Icon::Assistants => {
+            stroke(&[(0.0, -7.0), (2.1, -2.1), (7.0, 0.0), (2.1, 2.1),
+                (0.0, 7.0), (-2.1, 2.1), (-7.0, 0.0), (-2.1, -2.1), (0.0, -7.0)]);
+            canvas.draw_circle((cx + 6.3, cy - 6.2), 1.15, &paint);
+        }
+        Icon::ChatGpt | Icon::Claude => {
             thread_local! {
+                static CHATGPT_ICON: Option<skia_safe::Image> = skia_safe::Image::from_encoded(
+                    skia_safe::Data::new_copy(include_bytes!("../assets/chatgpt-icon.png"))
+                ).map(image_with_mipmaps);
                 static CLAUDE_ICON: Option<skia_safe::Image> = skia_safe::Image::from_encoded(
                     skia_safe::Data::new_copy(include_bytes!("../assets/claude-icon.png"))
                 ).map(image_with_mipmaps);
             }
-            CLAUDE_ICON.with(|image| {
+            let image = if icon == Icon::ChatGpt { &CHATGPT_ICON } else { &CLAUDE_ICON };
+            image.with(|image| {
                 if let Some(image) = image {
                     let mut image_paint = Paint::default();
                     image_paint.set_anti_alias(true);
@@ -1607,6 +1743,7 @@ fn draw_button_icon(canvas: &skia_safe::Canvas, rect: Rect, icon: Icon, alpha: u
                 }
             });
         }
+        Icon::Codex => draw_codex_mark(canvas, (cx, cy), 0.9, &paint),
         Icon::Notifications | Icon::NotificationsOff => {
             let mut outline = Paint::default();
             outline.set_anti_alias(true);
@@ -1630,6 +1767,11 @@ fn draw_button_icon(canvas: &skia_safe::Canvas, rect: Rect, icon: Icon, alpha: u
             stroke(&[(-1.5, 6.0), (1.5, 6.0)]);
             if matches!(icon, Icon::NotificationsOff) {
                 stroke(&[(-7.0, -7.0), (7.0, 7.0)]);
+            }
+        }
+        Icon::More => {
+            for dx in [-5.0, 0.0, 5.0] {
+                canvas.draw_circle((cx + dx, cy), 1.2, &paint);
             }
         }
         Icon::Eye | Icon::EyeOff => {
@@ -1672,6 +1814,40 @@ fn draw_button_icon(canvas: &skia_safe::Canvas, rect: Rect, icon: Icon, alpha: u
             stroke(&[(-2.0, -7.0), (2.0, -7.0)]);
         }
         Icon::Minus => stroke(&[(-5.0, 0.0), (5.0, 0.0)]),
+        Icon::Headphones | Icon::HeadphonesOff => {
+            let mut arch = skia_safe::Path::new();
+            arch.move_to((cx - 6.0, cy + 2.0));
+            arch.line_to((cx - 6.0, cy - 0.5));
+            arch.cubic_to((cx - 6.0, cy - 8.0), (cx + 6.0, cy - 8.0), (cx + 6.0, cy - 0.5));
+            arch.line_to((cx + 6.0, cy + 2.0));
+            canvas.draw_path(&arch, &outline);
+            box_outline(-7.0, 0.0, 3.5, 6.0, 1.4);
+            box_outline(3.5, 0.0, 3.5, 6.0, 1.4);
+            if icon == Icon::HeadphonesOff {
+                stroke(&[(-7.0, -7.0), (7.0, 7.0)]);
+            }
+        }
+        Icon::Discord => {
+            thread_local! {
+                // Clyde symbol from https://discord.com/branding
+                static DISCORD_PATH: Option<skia_safe::Path> = include_str!("../assets/discord-icon.svg")
+                    .split_once(" d=\"").and_then(|(_, data)| data.split_once('"'))
+                    .and_then(|(path, _)| skia_safe::Path::from_svg(path));
+            }
+            DISCORD_PATH.with(|path| {
+                if let Some(path) = path {
+                    let mut paint = Paint::default();
+                    paint.set_anti_alias(true);
+                    paint.set_color(Color::from_argb(alpha, 255, 255, 255));
+                    canvas.save();
+                    canvas.translate((cx, cy));
+                    canvas.scale((0.275, 0.275));
+                    canvas.translate((-32.0, -24.0));
+                    canvas.draw_path(path, &paint);
+                    canvas.restore();
+                }
+            });
+        }
         Icon::ScreenMirror => {
             let mut rear = skia_safe::Path::new();
             rear.move_to((cx - 2.5, cy + 2.0));
@@ -2256,6 +2432,37 @@ fn draw_notification_text(
 }
 const MUSIC_MODE_WIDTH: f32 = 344.0;
 const MUSIC_MODE_EXTRA_HEIGHT: f32 = 16.0;
+const MUSIC_TEXT_LEFT: f32 = 143.0;
+const MUSIC_TEXT_MAX_WIDTH: f32 = 158.0;
+
+
+struct MusicLabels {
+    title: String,
+    artist: String,
+    title_font: Font,
+    artist_font: Font,
+    song: String,
+    performer: String,
+    width: f32,
+}
+
+impl MusicLabels {
+    fn new(font: &Font, track: &media::Track) -> Self {
+        let mut title_font = font.clone();
+        title_font.set_size(15.0);
+        let mut artist_font = font.clone();
+        artist_font.set_size(12.0);
+        let song = fit_label(&title_font, &track.title, MUSIC_TEXT_MAX_WIDTH);
+        let performer = fit_label(&artist_font, &track.artist, MUSIC_TEXT_MAX_WIDTH);
+        let width = text_fallback::width(&title_font, &song)
+            .max(text_fallback::width(&artist_font, &performer));
+        Self { title: track.title.clone(), artist: track.artist.clone(), title_font, artist_font, song, performer, width }
+    }
+
+    fn matches(&self, track: &media::Track) -> bool {
+        self.title == track.title && self.artist == track.artist
+    }
+}
 
 fn draw_music_mode_button(
     canvas: &skia_safe::Canvas, rect: Rect, alpha: u8, hovered: bool, selected: bool,
@@ -2266,17 +2473,67 @@ fn draw_music_mode_button(
     canvas.restore();
 }
 
-fn save_music_mode(enabled: bool) -> std::io::Result<()> {
-    use winreg::{enums::HKEY_CURRENT_USER, RegKey};
-    let (key, _) = RegKey::predef(HKEY_CURRENT_USER).create_subkey(r"Software\WindowIsland")?;
-    key.set_value("MusicMode", &u32::from(enabled))
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u32)]
+enum MusicStyle {
+    Classic = 1,
+    Glow,
+    Pulse,
+    Wave,
+    Spectrum,
+}
+impl MusicStyle {
+    const ALL: [Self; 5] = [Self::Classic, Self::Glow, Self::Pulse, Self::Wave, Self::Spectrum];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Classic => "Классика",
+            Self::Glow => "Свечение",
+            Self::Pulse => "Пульс",
+            Self::Wave => "Волна",
+            Self::Spectrum => "Спектр",
+        }
+    }
+
+    fn intensity(self) -> f32 {
+        (self as u32 - 1) as f32 * 0.25
+    }
 }
 
-fn load_music_mode() -> bool {
+fn save_music_mode(style: Option<MusicStyle>) -> std::io::Result<()> {
     use winreg::{enums::HKEY_CURRENT_USER, RegKey};
-    RegKey::predef(HKEY_CURRENT_USER).open_subkey(r"Software\WindowIsland")
-        .and_then(|key| key.get_value::<u32, _>("MusicMode"))
-        .is_ok_and(|value| value != 0)
+    let (key, _) = RegKey::predef(HKEY_CURRENT_USER).create_subkey(r"Software\WindowIsland")?;
+    key.set_value("MusicModeV2", &style.map_or(0, |style| style as u32))
+}
+
+fn decode_music_mode(value: Option<u32>, legacy: bool) -> Option<MusicStyle> {
+    match value {
+        Some(value) => MusicStyle::ALL.into_iter().find(|style| *style as u32 == value),
+        None => legacy.then_some(MusicStyle::Classic),
+    }
+}
+
+fn load_music_mode() -> Option<MusicStyle> {
+    use winreg::{enums::HKEY_CURRENT_USER, RegKey};
+    let key = RegKey::predef(HKEY_CURRENT_USER).open_subkey(r"Software\WindowIsland").ok()?;
+    decode_music_mode(key.get_value::<u32, _>("MusicModeV2").ok(),
+        key.get_value::<u32, _>("MusicMode").is_ok_and(|value| value != 0))
+}
+
+const MUSIC_STYLE_EXTRA_WIDTH: f32 = 30.0;
+const MUSIC_STYLE_EXTRA_HEIGHT: f32 = 12.0;
+
+fn music_style_back() -> Rect {
+    button_rect(LEFT, PANEL_TOP)
+}
+fn music_style_off() -> Rect {
+    Rect::from_xywh(RIGHT - 68.0, PANEL_TOP, 68.0, BUTTON_SIZE)
+}
+fn music_style_row(index: usize) -> Rect {
+    Rect::from_xywh(LEFT, TOOLBAR_LIST_TOP + index as f32 * (BUTTON_SIZE + 4.0), RIGHT - LEFT, BUTTON_SIZE)
+}
+fn music_style_menu_height() -> f32 {
+    music_style_row(MusicStyle::ALL.len() - 1).bottom + PANEL_BOTTOM_PAD
 }
 
 struct CompactMediaLayout {
@@ -2291,8 +2548,8 @@ struct CompactMediaLayout {
 fn compact_media_layout(lyrics: f32, island_width: f32, title_width: f32) -> CompactMediaLayout {
     let t = lyrics.clamp(0.0, 1.0);
     let center = W as f32 / 2.0;
-    let bar_gap = 5.5 + 2.4 * t;
-    let bar_width = 3.0 + 0.7 * t;
+    let bar_gap = 6.7 + 2.6 * t;
+    let bar_width = 3.2 + 0.9 * t;
     let target_cover = center - (island_width + title_width) / 4.0;
     let target_wave_center = center + (island_width + title_width) / 4.0;
     let target_wave_start = target_wave_center - (8.0 * bar_gap + bar_width) / 2.0;
@@ -2306,16 +2563,34 @@ fn compact_media_layout(lyrics: f32, island_width: f32, title_width: f32) -> Com
         center_y: 23.0 + 4.0 * t,
     }
 }
-fn music_mode_layout(layout: CompactMediaLayout, amount: f32) -> CompactMediaLayout {
+fn music_mode_layout(
+    layout: CompactMediaLayout, amount: f32, intensity: f32, text_width: f32,
+) -> CompactMediaLayout {
     let mix = |a: f32, b: f32| a + (b - a) * amount;
+    let bar_start = (MUSIC_TEXT_LEFT + text_width + COMPACT_MEDIA_GAP + SPECTRUM_REVEAL_SHIFT).max(288.0);
+    let bar_width = 5.0 + 0.5 * intensity;
+    let bar_end = (W as f32 + MUSIC_MODE_WIDTH + MUSIC_STYLE_EXTRA_WIDTH * intensity) / 2.0 - 14.0;
+    let bar_gap = (bar_end - bar_start - bar_width) / 8.0;
     CompactMediaLayout {
-        cover_center_x: mix(layout.cover_center_x, 105.0),
-        cover_extra: mix(layout.cover_extra, 16.0),
-        bar_start: mix(layout.bar_start, 318.0),
-        bar_gap: mix(layout.bar_gap, 9.5),
-        bar_width: mix(layout.bar_width, 5.0),
-        bar_amplitude: mix(layout.bar_amplitude, 43.0),
-        center_y: mix(layout.center_y, 31.0),
+        cover_center_x: mix(layout.cover_center_x, 105.0 - 7.0 * intensity),
+        cover_extra: mix(layout.cover_extra, 16.0 + 6.0 * intensity),
+        bar_start: mix(layout.bar_start, bar_start),
+        bar_gap: mix(layout.bar_gap, bar_gap),
+        bar_width: mix(layout.bar_width, bar_width),
+        bar_amplitude: mix(layout.bar_amplitude, 43.0 + 10.0 * intensity),
+        center_y: mix(layout.center_y, 31.0 + 6.0 * intensity),
+    }
+}
+
+fn spectrum_bar_count(span: f32) -> usize {
+    if span >= 76.0 {
+        audio_meter::VISUAL_BANDS
+    } else if span >= 66.0 {
+        13
+    } else if span >= 52.0 {
+        11
+    } else {
+        9
     }
 }
 
@@ -2333,8 +2608,12 @@ fn fit_compact_media(
 
     let start = center + title_width / 2.0 + COMPACT_MEDIA_GAP + SPECTRUM_REVEAL_SHIFT;
     let end = right - COMPACT_MEDIA_GAP - (FOCUS_HIT_WIDTH + FOCUS_GAP) * focus_inline;
+    fit_spectrum(media, start, end);
+}
+
+fn fit_spectrum(media: &mut CompactMediaLayout, start: f32, end: f32) {
     let span = 8.0 * media.bar_gap + media.bar_width;
-    let scale = ((end - start) / span).clamp(0.0, 1.0);
+    let scale = if span > 0.0 { ((end - start) / span).clamp(0.0, 1.0) } else { 0.0 };
     media.bar_gap *= scale;
     media.bar_width *= scale;
     media.bar_start = media.bar_start.min(end - span * scale).max(start);
@@ -2981,6 +3260,7 @@ struct App {
     expanded: bool,
     settings: bool,
     settings_placement_open: bool,
+    more_tools_open: bool,
     shortcut_order: Vec<quick_access::Shortcut>,
     reorder_selected: Option<quick_access::Shortcut>,
     windows_view: bool,
@@ -2992,6 +3272,15 @@ struct App {
     search_rx: std::sync::mpsc::Receiver<screen_search::Event>,
     search_busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
     search_status: Option<(String, Instant)>,
+    discord: Option<discord::Service>,
+    discord_local: Option<discord_local::Observer>,
+    discord_call: Option<discord_local::Call>,
+    discord_button_hit: Option<Rect>,
+    discord_badge: Motion,
+    discord_bot_available: bool,
+    discord_admin_view: bool,
+    discord_snapshot: Option<discord::Snapshot>,
+    discord_disconnect: Option<(String, Instant)>,
     timers: timers::Timers,
     timer_edit: Option<String>,
     focus: focus::Focus,
@@ -3073,6 +3362,8 @@ struct App {
     last: Instant,
     frame: Duration,
     font: Font,
+    clock: ClockDisplay,
+    music_labels: Option<MusicLabels>,
     status_rx: std::sync::mpsc::Receiver<system_status::Status>,
     status: system_status::Status,
     media_rx: std::sync::mpsc::Receiver<Option<media::Track>>,
@@ -3112,8 +3403,12 @@ struct App {
     app_volume_request: u64,
     app_volume_seen: u64,
     volume_icons: Option<shelf::IconLoader>,
-    visual_levels: [f32; 9],
-    music_mode: bool,
+    visual_levels: [f32; audio_meter::VISUAL_BANDS],
+    music_mode: Option<MusicStyle>,
+    music_styles_open: bool,
+    music_style_motion: Motion,
+    light_show_visibility: Motion,
+    light_show: Option<music_light_show::LightShow>,
     music_mode_visibility: Motion,
     bass_pulse: audio_meter::BassPulse,
     commands: std::sync::mpsc::Sender<system_status::Command>,
@@ -3147,6 +3442,9 @@ impl App {
         let (file_icon_tx, file_icon_rx) = shelf::start_icon_loader(proxy.clone());
         let clipboard_enabled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(!shortcuts.hidden(quick_access::Shortcut::Clipboard)));
         let renderer = RendererMode::load();
+        let music_mode = load_music_mode();
+        let font = Font::from_typeface(typeface, 18.0);
+        let clock = ClockDisplay::new(&font, Instant::now());
         Self {
             window: None,
             gpu: None,
@@ -3162,6 +3460,7 @@ impl App {
             expanded: false,
             settings: false,
             settings_placement_open: false,
+            more_tools_open: false,
             shortcut_order: quick_access::load_order(),
             reorder_selected: None,
             windows_view: false,
@@ -3173,6 +3472,15 @@ impl App {
             search_rx,
             search_busy: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             search_status: None,
+            discord: None,
+            discord_local: None,
+            discord_call: None,
+            discord_button_hit: None,
+            discord_badge: Motion::default(),
+            discord_bot_available: false,
+            discord_admin_view: false,
+            discord_snapshot: None,
+            discord_disconnect: None,
             timers: timers::Timers::default(),
             timer_edit: None,
             focus: focus::Focus::default(),
@@ -3259,7 +3567,9 @@ impl App {
             moving: false,
             last: Instant::now(),
             frame: Duration::from_millis(16),
-            font: Font::from_typeface(typeface, 18.0),
+            font,
+            clock,
+            music_labels: None,
             status_rx,
             media_rx,
             media_tx: std::sync::Arc::new(media_tx),
@@ -3298,9 +3608,13 @@ impl App {
             app_volume_request: 0,
             app_volume_seen: 0,
             volume_icons: None,
-            visual_levels: [0.0; 9],
-            music_mode: load_music_mode(),
+            visual_levels: [0.0; audio_meter::VISUAL_BANDS],
+            music_mode,
+            music_styles_open: false,
+            music_style_motion: Motion { value: music_mode.map_or(0.0, MusicStyle::intensity), ..Motion::default() },
             music_mode_visibility: Motion::default(),
+            light_show_visibility: Motion::default(),
+            light_show: None,
             bass_pulse: audio_meter::BassPulse::default(),
             commands,
             watching_mixer: false,
@@ -3329,7 +3643,7 @@ impl App {
         let shortcuts = ordered_shortcuts(
             &self.shortcut_order, self.shortcuts, self.notifications_enabled,
         );
-        let clock_width = self.font.measure_str(current_clock_text(), None).0;
+        let clock_width = self.clock.width;
         let (rects, _, extra_rows_height) = shortcut_positions(shortcuts.len(), clock_width);
         (shortcuts.into_iter().zip(rects).collect(), extra_rows_height)
     }
@@ -3444,9 +3758,18 @@ impl App {
         self.settings = false;
         self.windows_view = false;
         self.devices_view = false;
-        self.quick_view = Some(quick_access::Shortcut::Codex);
+        self.quick_view = Some(quick_access::Shortcut::Assistants);
+        self.assistant_status_read = None;
         self.expanded = true;
         self.kick();
+    }
+
+    fn assistant_has_request(&self, claude: bool) -> bool {
+        if claude {
+            self.claude_pending.is_some()
+        } else {
+            self.codex_pending_question.is_some() || self.codex_pending_approval
+        }
     }
 
     fn open_assistant(&self, claude: bool) {
@@ -3464,7 +3787,7 @@ impl App {
                     if claude {
                         "Не удалось открыть Claude"
                     } else {
-                        "Не удалось открыть Codex"
+                        "Не удалось открыть ChatGPT"
                     }
                     .into(),
                 );
@@ -3642,8 +3965,187 @@ impl App {
         self.compact_feedback = Some(feedback);
     }
 
+    fn discord_local_call(&self) -> Option<&discord_local::Call> {
+        if self.discord_admin_view { None } else { self.discord_call.as_ref() }
+    }
+
+    fn discord_admin_button(&self) -> Rect {
+        if self.discord_admin_view { trailing_button(RIGHT, PANEL_TOP, 1) }
+        else { trailing_button(RIGHT, PANEL_TOP, PAGE_SIZE) }
+    }
+
+    fn discord_local_controls(call: &discord_local::Call) -> [(Rect, Icon, Option<discord_local::Action>); 4] {
+        use discord_local::Action;
+        [
+            (trailing_button(RIGHT, PANEL_TOP, 3), if call.muted == Some(true) { Icon::MicrophoneMuted } else { Icon::Microphone }, call.muted.map(|_| Action::Microphone)),
+            (trailing_button(RIGHT, PANEL_TOP, 2), if call.deafened == Some(true) { Icon::HeadphonesOff } else { Icon::Headphones }, call.deafened.map(|_| Action::Headphones)),
+            (trailing_button(RIGHT, PANEL_TOP, 1), Icon::ScreenMirror, (!call.streaming).then_some(if call.can_share { Action::Share } else { Action::Open })),
+            (trailing_button(RIGHT, PANEL_TOP, 0), Icon::Close, call.can_leave.then_some(Action::Leave)),
+        ]
+    }
+
+    fn draw_discord_call(
+        canvas: &skia_safe::Canvas, call: &discord_local::Call, font: &Font, alpha: u8,
+        page: usize, bot_available: bool, hover: &mut HoverRegions, buttons: &mut ButtonAnimations,
+    ) {
+        for (rect, icon, action) in Self::discord_local_controls(call) {
+            keycap(canvas, rect, icon, if action.is_some() { alpha } else { alpha / 3 },
+                action.is_some() && hover.hit(rect), buttons);
+        }
+        if bot_available {
+            let admin = trailing_button(RIGHT, PANEL_TOP, PAGE_SIZE);
+            keycap(canvas, admin, Icon::Mixer, alpha, hover.hit(admin), buttons);
+        }
+        let title = discord_call_title(bot_available);
+        if hover.hit(title) {
+            rounded(canvas, title, 8.0, Color::from_argb(alpha / 12, 235, 238, 245));
+        }
+        let label_color = Color::from_argb(alpha, 165, 173, 188);
+        let text_color = Color::from_argb(alpha, 235, 238, 245);
+        let channel = fit_label(font, &call.channel, title.width() - 8.0);
+        let elapsed = call.elapsed.as_deref().map(|text| discord_elapsed(text)
+            .unwrap_or_else(|| fit_label(font, text, title.width() - 8.0)));
+        let baseline = if elapsed.is_some() { title.top + 13.0 } else { title.center_y() + 4.0 };
+        draw_label(canvas, font, &channel, title.left + 4.0, baseline, text_color);
+        if let Some(elapsed) = elapsed {
+            draw_label(canvas, font, &elapsed, title.left + 4.0, title.bottom - 3.0, label_color);
+        }
+        let Some(members) = call.members.as_ref() else { return };
+        let pages = members.len().div_ceil(PAGE_SIZE).max(1);
+        let page = page.min(pages - 1);
+        let stream_label = "В эфире";
+        let stream_width = text_fallback::width(font, stream_label);
+        for (index, member) in members.iter().skip(page * PAGE_SIZE).take(PAGE_SIZE).enumerate() {
+            let row = discord_row(index);
+            let name_limit = row.width() - if member.streaming { stream_width + CONTROL_GAP } else { 0.0 };
+            let name = fit_label(font, &member.name, name_limit);
+            draw_label(canvas, font, &name, row.left, row.center_y() + 4.0, text_color);
+            if member.streaming {
+                draw_label(canvas, font, stream_label, row.right - stream_width,
+                    row.center_y() + 4.0, label_color);
+            }
+        }
+        if pages > 1 {
+            let (previous, next) = discord_page_buttons();
+            for (rect, icon, enabled) in [(previous, Icon::Previous, page > 0), (next, Icon::Next, page + 1 < pages)] {
+                keycap(canvas, rect, icon, if enabled { alpha } else { alpha / 3 }, enabled && hover.hit(rect), buttons);
+            }
+        }
+    }
+
+    fn click_discord(&mut self) {
+        if self.discord_call.is_some() && self.discord_bot_available
+            && contains(self.discord_admin_button(), self.cursor)
+        {
+            self.discord_admin_view = !self.discord_admin_view;
+            self.page = 0;
+            if self.discord_admin_view && self.discord.is_none() {
+                self.discord = discord::Service::start(self.search_proxy.clone());
+                self.discord_snapshot = self.discord.as_ref().map(discord::Service::snapshot);
+            }
+            return;
+        }
+        if let Some(call) = self.discord_local_call() {
+            if let Some(action) = Self::discord_local_controls(call).into_iter().find_map(|(rect, _, action)| {
+                if contains(rect, self.cursor) { action } else { None }
+            }) {
+                if !self.discord_local.as_ref().is_some_and(|observer| observer.act(action)) {
+                    self.search_status = Some(("Discord пока недоступен".into(), Instant::now()));
+                }
+                return;
+            }
+            if let Some(members) = call.members.as_ref().filter(|members| members.len() > 4) {
+                let pages = members.len().div_ceil(4);
+                let (previous, next) = discord_page_buttons();
+                if contains(previous, self.cursor) {
+                    self.page = self.page.min(pages - 1).saturating_sub(1);
+                } else if contains(next, self.cursor) {
+                    self.page = (self.page + 1).min(pages - 1);
+                }
+            }
+            if contains(discord_call_title(self.discord_bot_available), self.cursor)
+                && !self.discord_local.as_ref().is_some_and(|observer| observer.act(discord_local::Action::Open))
+            {
+                self.search_status = Some(("Discord пока недоступен".into(), Instant::now()));
+            }
+            return;
+        }
+        let stream = self.discord_call.is_none() && contains(trailing_button(RIGHT, PANEL_TOP, 1), self.cursor);
+        if stream || contains(trailing_button(RIGHT, PANEL_TOP, 0), self.cursor) {
+            let window = list_windows(self.hwnd).into_iter().find(|&hwnd| {
+                discord::is_desktop_client(&window_executable(hwnd))
+            });
+            let window = window.map(|handle| handle as usize);
+            let tx = self.search_tx.clone();
+            let proxy = self.search_proxy.clone();
+            std::thread::spawn(move || {
+                let status = discord::open(window, stream);
+                if let Some(status) = status {
+                    let _ = tx.send(status.into());
+                    let _ = proxy.send_event(());
+                }
+            });
+            return;
+        }
+        let Some(snapshot) = self.discord_snapshot.as_ref() else { return };
+        let Some(service) = self.discord.as_ref() else { return };
+        let pages = snapshot.members.len().div_ceil(4).max(1);
+        let page = self.page.min(pages - 1);
+        let (previous, next) = discord_page_buttons();
+        if pages > 1 && contains(previous, self.cursor) {
+            self.page = page.saturating_sub(1);
+        } else if pages > 1 && contains(next, self.cursor) {
+            self.page = (page + 1).min(pages - 1);
+        } else {
+            for (index, member) in snapshot.members.iter().skip(page * 4).take(4).enumerate() {
+                let row = discord_row(index);
+                if contains(discord_row_button(row.right, row.top, 1), self.cursor) {
+                    self.discord_disconnect = None;
+                    if !service.act(&member.id, discord::Action::Mute(!member.muted)) {
+                        self.search_status = Some(("Discord недоступен".into(), Instant::now()));
+                    }
+                    break;
+                }
+                if contains(discord_row_button(row.right, row.top, 0), self.cursor) {
+                    if self.discord_disconnect.as_ref().is_some_and(|(id, at)| {
+                        id == &member.id && at.elapsed() < Duration::from_secs(8)
+                    }) {
+                        self.discord_disconnect = None;
+                        if !service.act(&member.id, discord::Action::Disconnect) {
+                            self.search_status = Some(("Discord недоступен".into(), Instant::now()));
+                        }
+                    } else {
+                        self.discord_disconnect = Some((member.id.clone(), Instant::now()));
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    fn click_more_tools(&mut self, height: f32) -> bool {
+        let tools = secondary_shortcuts(self.shortcuts, self.notifications_enabled);
+        if tools.is_empty() {
+            return false;
+        }
+        if contains(more_tools_button(height), self.cursor) {
+            self.more_tools_open = !self.more_tools_open;
+            return true;
+        }
+        if self.more_tools_open {
+            for (index, shortcut) in tools.into_iter().enumerate() {
+                if contains(more_tool_row(height, index), self.cursor) {
+                    self.activate_shortcut(shortcut);
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     fn activate_shortcut(&mut self, shortcut: quick_access::Shortcut) {
         use quick_access::Shortcut;
+        if self.shortcuts.hidden(shortcut) { return; }
         if shortcut == Shortcut::Files {
             self.downloads_view = false;
         }
@@ -3667,12 +4169,28 @@ impl App {
                     self.quick_view = Some(shortcut);
                 }
             }
+            Shortcut::Discord => {
+                if let Some(observer) = &self.discord_local {
+                    self.discord_call = observer.call();
+                    observer.refresh();
+                }
+                self.page = 0;
+                self.quick_view = Some(shortcut);
+                self.discord_disconnect = None;
+                self.discord_admin_view = false;
+                self.discord_bot_available = discord::configured();
+                if self.discord_call.is_none() && self.discord.is_none() && self.discord_bot_available {
+                    self.discord = discord::Service::start(self.search_proxy.clone());
+                }
+                self.discord_snapshot = self.discord.as_ref().map(discord::Service::snapshot);
+            }
             Shortcut::ScreenMirror => {
                 self.quick_view = Some(shortcut);
                 if self.airplay.is_none() {
                     self.start_airplay();
                 }
             }
+            Shortcut::Assistants => self.show_assistant_status(),
             Shortcut::Codex => {
                 if self.codex_pending_question.is_some() {
                     self.close_codex_reply();
@@ -3742,6 +4260,7 @@ impl App {
             }
             quick_access::Shortcut::Lyrics | quick_access::Shortcut::Spotify => {
                 self.settings = true;
+                self.music_styles_open = false;
             }
             _ => {
                 self.quick_view = Some(shortcut);
@@ -3854,10 +4373,9 @@ impl App {
         }
         self.window.as_ref().unwrap().request_redraw();
     }
-    fn toggle_music_mode(&mut self) {
-        let enabled = !self.music_mode;
-        if save_music_mode(enabled).is_ok() {
-            self.music_mode = enabled;
+    fn set_music_mode(&mut self, style: Option<MusicStyle>) {
+        if save_music_mode(style).is_ok() {
+            self.music_mode = style;
         } else {
             self.search_status = Some(("Не удалось сохранить режим музыки".into(), Instant::now()));
         }
@@ -3934,11 +4452,14 @@ impl App {
             self.open_update();
         }
         self.focus.update(now);
-        if self.assistant_status_read.is_none_or(|last| now.saturating_duration_since(last) >= Duration::from_secs(1)) {
+        self.clock.refresh(&self.font, now);
+        if self.expanded && self.quick_view == Some(quick_access::Shortcut::Assistants)
+            && self.assistant_status_read.is_none_or(|last| now.saturating_duration_since(last) >= Duration::from_secs(1))
+        {
             self.assistant_tasks = assistant_status::read();
             self.assistant_status_read = Some(now);
         }
-        if self.timers.update(now) {
+        if self.timers.update(now) && !self.shortcuts.hidden(quick_access::Shortcut::Timer) {
             unsafe {
                 MessageBeep(0x40);
             }
@@ -4118,7 +4639,7 @@ impl App {
                     {
                         continue;
                     }
-                    if self.notifications_enabled {
+                    if self.notifications_enabled && !self.shortcuts.hidden(quick_access::Shortcut::Notifications) {
                         if self.focus.active() {
                             self.focus.received = self.focus.received.saturating_add(1);
                             continue;
@@ -4420,7 +4941,7 @@ impl App {
             self.notification = None;
             self.notification_transition.previous = None;
         }
-        let query = if self.lyrics_enabled {
+        let query = if self.lyrics_enabled && !self.shortcuts.hidden(quick_access::Shortcut::Lyrics) {
             self.track.as_ref().and_then(media_lyrics_query)
         } else {
             None
@@ -4458,9 +4979,10 @@ impl App {
             }
         }
         let playing = self.track.as_ref().is_some_and(|track| track.playing);
-        let music_mode_available = self.music_mode && playing
+        let music_mode_available = self.music_mode.is_some() && playing
             && !self.shortcuts.hidden(quick_access::Shortcut::Music);
-        let timer_header = (!self.expanded).then(|| self.timers.compact_display(now)).flatten();
+        let timer_header = (!self.expanded && !self.shortcuts.hidden(quick_access::Shortcut::Timer))
+            .then(|| self.timers.compact_display(now)).flatten();
         let music_mode_target = music_mode_available && !self.expanded && timer_header.is_none();
         let current_lyric = if !self.expanded
             && self.lyrics_enabled
@@ -4536,15 +5058,42 @@ impl App {
         };
         self.music_mode_visibility.step(u8::from(music_mode_target) as f32, dt, 21.0, self.reduce);
         let music_mix = self.music_mode_visibility.value.clamp(0.0, 1.0);
-        let assistant_panel_statuses = [false, true].map(|claude| self.assistant_state(claude));
-        let focus_visible = self.focus.visible(now) && self.notifications_enabled;
+        let light_show_target = if !self.reduce && music_mode_target
+            && self.music_mode == Some(MusicStyle::Spectrum) && !self.file_hover
+            && self.notification.is_none() && self.compact_feedback.is_none()
+        { 1.0 } else { 0.0 };
+        self.light_show_visibility.step(light_show_target, dt, 15.0, self.reduce);
+        let style_target = self.music_mode.map_or(0.0, MusicStyle::intensity);
+        self.music_style_motion.step(style_target, dt, 18.0, self.reduce);
+        let music_intensity = self.music_style_motion.value.clamp(0.0, 1.0);
+        let music_height = MUSIC_MODE_EXTRA_HEIGHT + MUSIC_STYLE_EXTRA_HEIGHT * music_intensity;
+        let music_width = MUSIC_MODE_WIDTH + MUSIC_STYLE_EXTRA_WIDTH * music_intensity;
+        let assistant_enabled = [quick_access::Shortcut::Codex, quick_access::Shortcut::Claude]
+            .map(|shortcut| !self.shortcuts.hidden(shortcut));
+        let assistant_panel_statuses = std::array::from_fn::<_, 2, _>(|index| {
+            assistant_enabled[index].then(|| self.assistant_state(index == 1)).flatten()
+        });
+        let assistant_panel_requests = std::array::from_fn::<_, 2, _>(|index| {
+            assistant_enabled[index] && self.assistant_has_request(index == 1)
+        });
+        let assistant_replyable = [
+            assistant_enabled[0] && self.codex_pending_question.is_some(),
+            assistant_enabled[1] && self.claude_pending.is_some(),
+        ];
+        let assistant_hub_pending = assistant_panel_requests.into_iter().any(|pending| pending);
+        let focus_visible = self.focus.visible(now) && self.notifications_enabled
+            && !self.shortcuts.hidden(quick_access::Shortcut::Notifications);
         if self.quick_view != Some(quick_access::Shortcut::Notifications) || self.codex_reply_id.is_some() {
             self.focus_options_open = false;
         }
         let focus_target = f32::from(u8::from(!self.expanded && focus_visible));
         self.focus_motion.step(focus_target, dt, 20.0, self.reduce);
 
-        let (shortcut_layout, extra_rows_height) = self.shortcut_layout();
+        let (shortcut_layout, extra_rows_height) = if self.expanded || self.opening.value > 0.0 {
+            self.shortcut_layout()
+        } else {
+            (Vec::new(), 0.0)
+        };
         let height_target = if self.expanded {
             if self.updates.open {
                 self.updates.panel_height(&self.font)
@@ -4556,6 +5105,8 @@ impl App {
                 )
             } else if self.windows_view {
                 window_view_height(self.windows.len())
+            } else if self.settings && self.music_styles_open {
+                music_style_menu_height()
             } else if self.settings {
                 settings_height(self.settings_placement_open, extra_rows_height)
             } else if self.quick_view == Some(quick_access::Shortcut::Notifications) {
@@ -4576,13 +5127,27 @@ impl App {
                     self.dropped_files.len()
                 })
             } else if let Some(view) = self.quick_view {
-                quick_height(view, self.status.sessions.len())
+                if view == quick_access::Shortcut::Discord {
+                    if let Some(call) = self.discord_local_call() {
+                        discord_height(call.members.as_ref().map_or(0, Vec::len))
+                    } else {
+                        discord_height(self.discord_snapshot.as_ref().map_or(1, |snapshot| snapshot.members.len().max(1)))
+                    }
+                } else {
+                    let rows = if view == quick_access::Shortcut::Assistants {
+                        self.shortcuts.assistants().count()
+                    } else {
+                        self.status.sessions.len()
+                    };
+                    quick_height(view, rows)
+                }
             } else {
-                panel.height()
+                let tools = secondary_shortcuts(self.shortcuts, self.notifications_enabled);
+                more_tools_height(panel.height(), tools.len(), self.more_tools_open)
             }
         } else {
             46.0 + 48.0 * self.lyrics_visibility.value.clamp(0.0, 1.0)
-                + MUSIC_MODE_EXTRA_HEIGHT * music_mix
+                + music_height * music_mix
         };
         let speed = if self.expanded { 22.0 } else { 29.0 };
         self.opening.step(target, dt, speed, self.reduce);
@@ -4616,7 +5181,7 @@ impl App {
         };
         self.compact_width
             .step(compact_target, dt, speed, self.reduce);
-        let media_target = if playing && !self.expanded { 1.0 } else { 0.0 };
+        let media_target = if playing && !self.expanded && !self.shortcuts.hidden(quick_access::Shortcut::Music) { 1.0 } else { 0.0 };
         self.media_visibility
             .step(media_target, dt, 19.0, self.reduce);
         let backdrop_target = if playing
@@ -4650,6 +5215,8 @@ impl App {
         self.moving = self.cover_transition.is_some()
             || self.media_visibility.value != media_target
             || self.music_mode_visibility.value != u8::from(music_mode_target) as f32
+            || self.music_style_motion.value != style_target
+            || self.light_show_visibility.value != light_show_target
             || self.backdrop_visibility.value != backdrop_target
             || self.focus_motion.value != focus_target
             || self.opening.value != target
@@ -4722,14 +5289,22 @@ impl App {
         };
         let pulse = if gradient_active && !self.reduce {
             let (pulse, onset) = self.bass_pulse.step(spectrum, dt);
-            self.gradient_motion.step(dt, onset);
+            self.gradient_motion.step(dt, onset, music_intensity, spectrum);
+            if let Some(strength) = onset.filter(|_| light_show_target > 0.0) {
+                self.gradient_motion.start_beat_beam(strength);
+            }
             pulse
         } else {
             self.bass_pulse = audio_meter::BassPulse::default();
-            self.gradient_motion.fade_ripples(dt);
+            self.gradient_motion.settle(dt);
             0.0
         };
-        for (current, target) in self.visual_levels.iter_mut().zip(spectrum) {
+        let visual_bands = if meter_active {
+            self.meter.as_ref().map_or([0.0; audio_meter::VISUAL_BANDS], audio_meter::Meter::visual_levels)
+        } else {
+            [0.0; audio_meter::VISUAL_BANDS]
+        };
+        for (current, target) in self.visual_levels.iter_mut().zip(visual_bands) {
             let speed = if target > *current { 30.0 } else { 9.0 };
             *current += (target - *current) * (1.0 - (-speed * dt).exp());
         }
@@ -4744,13 +5319,15 @@ impl App {
         let (notice_width, notice_opacity) =
             notification_visuals(self.notification_slide.value, self.notification.is_some());
         let ordinary_width = 240.0 + 100.0 * self.lyrics_visibility.value.max(notice_width).clamp(0.0, 1.0);
-        let compact_width = ordinary_width + (MUSIC_MODE_WIDTH - ordinary_width) * music_mix;
+        let compact_width = ordinary_width + (music_width - ordinary_width) * music_mix;
         let compact_base_width = 240.0
             + (160.0 - 112.0 * self.compact_width.value.clamp(0.0, 1.0)) * progress
             + (compact_width - 240.0 + 8.0 * hover) * (1.0 - progress);
         let drag_hint = self.file_hover_visibility.value.clamp(0.0, 1.0);
         let hover_expand = drag_hint * (1.0 - progress);
         let music_strength = music_mix * (1.0 - progress) * (1.0 - hover_expand);
+        let detail = music_intensity * music_strength;
+        let music_center_offset = 6.0 * detail;
         let normal_height = (self.height.value * HT as f32).clamp(46.0, HT as f32);
         let feedback_phase = self.compact_feedback.as_ref()
             .map_or(0.0, |feedback| feedback.phase_visible(now, self.reduce));
@@ -4785,8 +5362,8 @@ impl App {
         let focus_side = FOCUS_SIDE_WIDTH * focus_opacity * focus_edge;
         let right_file = if self.file_side > 0 { file_visibility } else { 0.0 };
         let has_timer = timer_header.is_some();
-        let title = timer_header.unwrap_or_else(current_clock_text);
-        let (tw, _) = self.font.measure_str(&title, None);
+        let title = timer_header.as_deref().unwrap_or(&self.clock.text);
+        let tw = if has_timer { self.font.measure_str(title, None).0 } else { self.clock.width };
         let focus_inline_media = focus_opacity * media_visibility * (1.0 - focus_edge);
         let inline_clearance = 16.0 * (1.0 - self.lyrics_visibility.value.clamp(0.0, 1.0))
             * (right_file + f32::from(u8::from(title.ends_with('%')))) * focus_inline_media;
@@ -4794,20 +5371,38 @@ impl App {
         let (base_width, content_left, file_width, content_width) =
             island_geometry(base_width, file_reveal, self.file_side, download_side + focus_side);
         let update_side = update_compact.side_width().min((content_left - 2.0).max(0.0));
-        let left = content_left - update_side;
-        let width = content_width + update_side;
+        let discord_target = if self.discord_call.is_some() && !self.shortcuts.hidden(quick_access::Shortcut::Discord)
+            && !self.file_hover && notice_opacity < 0.1 { 1.0 } else { 0.0 };
+        self.discord_badge.step(discord_target, dt, 22.0, self.reduce);
+        self.moving |= self.discord_badge.value != discord_target;
+        let discord_reveal = self.discord_badge.value.clamp(0.0, 1.0) * (1.0 - progress);
+        let discord_side = (27.0 * discord_reveal).min((content_left - update_side - 2.0).max(0.0));
+        let left = content_left - update_side - discord_side;
+        let width = content_width + update_side + discord_side;
         let footer_height = update_compact.footer_height();
         let update_footer = Rect::from_xywh(content_left + 12.0, height + 4.0, content_width - 24.0, update_compact.card_height());
-        let update_badge = Rect::from_xywh(left + 6.0, 7.0 + 8.0 * music_strength, 32.0, 32.0);
+        let update_badge = Rect::from_xywh(content_left - update_side + 6.0, 7.0 + 8.0 * music_strength + music_center_offset, 32.0, 32.0);
         let height = (height + footer_height).min(HT as f32);
-        let file_chip = compact_file_chip(content_left, file_width, self.file_side, music_strength);
+        let mut file_chip = compact_file_chip(content_left, file_width, self.file_side, music_strength);
+        file_chip.offset((0.0, music_center_offset));
         self.file_chip_hit = (!self.expanded && !self.file_hover && file_target > 0.0
             && file_visibility > 0.8).then_some(file_chip);
         let main_left = content_left + if self.file_side < 0 { file_width - base_width } else { 0.0 };
         let music_shift = (main_left + base_width / 2.0 - W as f32 / 2.0) * music_strength;
         let rect = Rect::from_xywh(left, 0.0, width, height);
-        let radius = (23.0 + 7.0 * progress + 4.0 * music_mix * (1.0 - progress))
+        let compact_lyrics = self.lyrics_visibility.value.clamp(0.0, 1.0) * (1.0 - progress);
+        let radius = (23.0 + 7.0 * progress + 4.0 * music_mix * (1.0 - progress)
+            + 2.0 * detail + 6.0 * compact_lyrics)
             .min(width / 2.0).min(height / 2.0);
+        if self.light_show.is_some() || self.light_show_visibility.value > 0.015 {
+            let beam_opacity = self.light_show_visibility.value.clamp(0.0, 1.0)
+                * (1.0 - progress) * (1.0 - hover_expand) * music_mix
+                * self.gradient_motion.spotlight_visibility(pulse);
+            music_light_show::LightShow::render(
+                &mut self.light_show, windows::Win32::Foundation::HWND(self.hwnd),
+                self.display, rect, radius, palette, &self.gradient_motion, pulse, beam_opacity, now,
+            );
+        }
         if let Some(window) = self.mirror_observer.as_ref().and_then(airplay_window::Observer::take_window) {
             self.mirror_reveal = Some(airplay_window::Reveal::new(window, now));
         }
@@ -4820,7 +5415,8 @@ impl App {
         }
         let contour = IslandShape::scaled(left, width, height, radius, scale);
         HIT_SHAPE.with(|shape| shape.set(contour));
-        let dimensions = contour.window_region();
+        let mask_lyrics = compact_lyrics > 0.001 && mirror_neck.is_none();
+        let dimensions = contour.window_region(mask_lyrics);
         if self.window_region != Some(dimensions) || mirror_neck.is_some() {
             let region = make_island_region(dimensions);
             if !region.is_null() {
@@ -4840,26 +5436,52 @@ impl App {
         let mut paint = Paint::default();
         paint.set_anti_alias(true);
         paint.set_color(Color::BLACK);
-        canvas.draw_rrect(shape, &paint);
+        if mask_lyrics {
+            let mut background = rect;
+            background.outset((1.0, 1.0));
+            canvas.draw_rect(background, &paint);
+        } else {
+            canvas.draw_rrect(shape, &paint);
+        }
         paint.set_style(skia_safe::PaintStyle::Stroke);
         paint.set_stroke_width(1.0);
         let v = (20.0 + 24.0 * hover + 70.0 * self.file_hover_visibility.value.clamp(0.0, 1.0)) as u8;
         paint.set_color(Color::from_argb(255, v, v, v));
-        canvas.draw_rrect(shape, &paint);
+        if mask_lyrics {
+            let mut border = rect;
+            border.inset((0.55, 0.55));
+            let corner = (radius - 0.55).max(0.0);
+            canvas.draw_round_rect(border, corner, corner, &paint);
+        } else {
+            canvas.draw_rrect(shape, &paint);
+        }
         if let Some(neck) = mirror_neck {
             neck.draw(canvas);
         }
         paint.set_style(skia_safe::PaintStyle::Fill);
         paint.set_color(Color::WHITE);
         let visual = media_visibility > 0.001 && !self.reduce;
-        let compact_lyrics = self.lyrics_visibility.value.clamp(0.0, 1.0) * (1.0 - progress);
         let mut compact_layout = compact_media_layout(compact_lyrics, compact_base_width, tw);
         fit_compact_media(
             &mut compact_layout, tw, main_left + base_width - 8.0 * right_file, focus_inline_media,
         );
-        let mut compact_layout = music_mode_layout(compact_layout, music_strength);
+        let music_labels = self.track.as_ref().filter(|_| music_strength > 0.001).and_then(|track| {
+            if self.music_labels.as_ref().is_none_or(|labels| !labels.matches(track)) {
+                self.music_labels = Some(MusicLabels::new(&self.font, track));
+            }
+            self.music_labels.as_ref()
+        });
+        let music_text_width = music_labels.map_or(MUSIC_TEXT_MAX_WIDTH, |labels| labels.width);
+        let mut compact_layout = music_mode_layout(compact_layout, music_strength, music_intensity, music_text_width);
         compact_layout.cover_center_x += music_shift;
         compact_layout.bar_start += music_shift;
+        if right_file > 0.0 {
+            let start = compact_layout.bar_start;
+            let end = start + 8.0 * compact_layout.bar_gap + compact_layout.bar_width;
+            let file_end = file_chip.left - COMPACT_MEDIA_GAP;
+            let limit = end + (file_end - end).min(0.0) * right_file;
+            fit_spectrum(&mut compact_layout, start, limit);
+        }
         let focus_bounds = compact_focus_bounds(left + width, focus_edge, tw, &compact_layout, media_visibility);
         let feedback_bounds = compact_feedback_bounds(
             base_width,
@@ -4867,7 +5489,8 @@ impl App {
             feedback_phase,
             self.compact_feedback.as_ref().is_some_and(|feedback| now >= feedback.expires - FEEDBACK_OUT),
         );
-        let download_badge = download_badge_bounds(feedback_bounds, left + width - focus_side, dock, music_strength);
+        let mut download_badge = download_badge_bounds(feedback_bounds, left + width - focus_side, dock, music_strength);
+        download_badge.offset((0.0, music_center_offset * dock));
         self.download_banner_hit = self.compact_feedback.as_ref().and_then(|feedback| {
             if self.expanded || self.file_hover {
                 return None;
@@ -4899,7 +5522,7 @@ impl App {
         });
         // Grow the artwork out of the compact cover and into the panel background.
         let expanded_backdrop = self.backdrop_visibility.value.clamp(0.0, 1.0);
-        let gradient_backdrop = if self.music_mode && !self.shortcuts.hidden(quick_access::Shortcut::Music) {
+        let gradient_backdrop = if self.music_mode.is_some() && !self.shortcuts.hidden(quick_access::Shortcut::Music) {
             expanded_backdrop
         } else {
             0.0
@@ -4942,16 +5565,22 @@ impl App {
         let gradient_opacity = 1.0 - (1.0 - music_strength) * (1.0 - gradient_backdrop);
         if gradient_opacity > 0.001 {
             canvas.save();
-            canvas.clip_rrect(shape, skia_safe::ClipOp::Intersect, true);
+            if !mask_lyrics {
+                canvas.clip_rrect(shape, skia_safe::ClipOp::Intersect, true);
+            }
             let still = GradientMotion::default();
             let motion = if self.reduce { &still } else { &self.gradient_motion };
-            palette.draw(canvas, rect, motion, pulse, gradient_opacity);
+            palette.draw(canvas, rect, motion, pulse, gradient_opacity, music_intensity);
+            if let Some(style) = self.music_mode {
+                palette.draw_effect(canvas, rect, radius, motion, pulse, gradient_opacity, style);
+
+            }
             let mut border = Paint::default();
             border.set_anti_alias(true);
             border.set_stroke(true);
             border.set_stroke_width(1.0 + pulse);
             border.set_color(Color::from_argb(
-                (gradient_opacity * (30.0 + 100.0 * pulse)) as u8,
+                (gradient_opacity * (30.0 + 22.0 * music_intensity + (100.0 + 45.0 * music_intensity) * pulse)) as u8,
                 wave_color[0] as u8, wave_color[1] as u8, wave_color[2] as u8,
             ));
             canvas.draw_rrect(shape, &border);
@@ -4989,7 +5618,7 @@ impl App {
             } else {
                 1.0 - progress
             };
-        let header_height = 46.0 + MUSIC_MODE_EXTRA_HEIGHT * music_strength;
+        let header_height = 46.0 + music_height * music_strength;
         let file_inset = 8.0 * file_visibility * music_strength;
         let header_left = main_left + if self.file_side < 0 { file_inset } else { 0.0 };
         let notice_header = Rect::from_xywh(header_left, 0.0, base_width - file_inset, header_height);
@@ -5042,16 +5671,10 @@ impl App {
                 );
             }
         }
-        if let Some(track) = self.track.as_ref().filter(|_| music_strength > 0.001) {
-            let mut title_font = self.font.clone();
-            title_font.set_size(15.0);
-            let mut artist_font = self.font.clone();
-            artist_font.set_size(12.0);
-            let song = fit_label(&title_font, &track.title, 158.0);
-            let artist = fit_label(&artist_font, &track.artist, 158.0);
-            draw_label(canvas, &title_font, &song, 143.0 + music_shift, 27.0,
+        if let Some(labels) = music_labels {
+            draw_label(canvas, &labels.title_font, &labels.song, MUSIC_TEXT_LEFT + music_shift, 27.0,
                 Color::from_argb((music_strength * 245.0) as u8, 246, 246, 246));
-            draw_label(canvas, &artist_font, &artist, 143.0 + music_shift, 45.0,
+            draw_label(canvas, &labels.artist_font, &labels.performer, MUSIC_TEXT_LEFT + music_shift, 45.0,
                 Color::from_argb((music_strength * 200.0) as u8, 212, 212, 212));
         }
         if media_visibility > 0.001
@@ -5059,7 +5682,7 @@ impl App {
         {
             let cover_reveal = (media_visibility / 0.82).clamp(0.0, 1.0);
             let cover_reveal = cover_reveal * cover_reveal * (3.0 - 2.0 * cover_reveal);
-            let size = 26.0 + (8.0 + compact_layout.cover_extra) * cover_reveal + 5.0 * pulse;
+            let size = 26.0 + (8.0 + compact_layout.cover_extra) * cover_reveal + (5.0 + 3.0 * detail) * pulse;
             let cover_rect = Rect::from_xywh(
                 compact_layout.cover_center_x + 6.0 * (1.0 - cover_reveal) - size / 2.0,
                 compact_layout.center_y - size / 2.0,
@@ -5092,22 +5715,31 @@ impl App {
 
         if visual || music_strength > 0.001 {
             let x0 = compact_layout.bar_start;
-            // Each bar represents a logarithmic frequency range, bass to treble.
-            for index in 0..9 {
-                let offset = index as f32 * 0.025;
+            let span = 8.0 * compact_layout.bar_gap + compact_layout.bar_width;
+            let count = spectrum_bar_count(span);
+            let pitch = span / (count as f32 - 1.0 + 0.55);
+            let width = pitch * 0.55;
+            let mut bar = Paint::default();
+            bar.set_anti_alias(true);
+            // Narrow layouts combine neighboring bands while preserving their peaks.
+            for index in 0..count {
+                let position = index as f32 / (count - 1) as f32;
+                let offset = position * 0.20;
                 let reveal = ((media_visibility - offset) / (1.0 - offset)).clamp(0.0, 1.0);
                 let reveal = reveal * reveal * (3.0 - 2.0 * reveal);
                 let level = if self.reduce {
-                    [0.22, 0.34, 0.48, 0.39, 0.58, 0.47, 0.29, 0.36, 0.20][index] * music_strength
+                    [0.22, 0.34, 0.48, 0.39, 0.58, 0.47, 0.29, 0.36, 0.20][(position * 8.0).round() as usize]
+                        * music_strength
                 } else {
-                    let level = self.visual_levels[index].clamp(0.0, 1.0);
-                    let emphasis = level.powf(0.58) * 0.95 + pulse * (0.24 - 0.022 * index as f32);
+                    let first = index * audio_meter::VISUAL_BANDS / count;
+                    let end = (index + 1) * audio_meter::VISUAL_BANDS / count;
+                    let level = self.visual_levels[first..end].iter().copied().fold(0.0, f32::max).clamp(0.0, 1.0);
+                    let emphasis = level.powf(0.83 - 0.10 * detail) * (0.95 + 0.06 * detail)
+                        + pulse * (0.24 + 0.12 * detail - 0.176 * position);
                     (level + (emphasis - level) * music_strength).clamp(0.0, 1.0)
                 };
                 let height = (2.5 + compact_layout.bar_amplitude * level) * reveal;
                 let intensity = 0.72 + 0.28 * level;
-                let mut bar = Paint::default();
-                bar.set_anti_alias(true);
                 bar.set_color(Color::from_argb(
                     (235.0 * reveal) as u8,
                     (wave_color[0] * intensity) as u8,
@@ -5116,14 +5748,14 @@ impl App {
                 ));
                 canvas.draw_round_rect(
                     Rect::from_xywh(
-                        x0 + index as f32 * compact_layout.bar_gap
+                        x0 + index as f32 * pitch
                             - SPECTRUM_REVEAL_SHIFT * (1.0 - reveal),
                         compact_layout.center_y - height / 2.0,
-                        compact_layout.bar_width,
+                        width,
                         height,
                     ),
-                    compact_layout.bar_width / 2.0,
-                    compact_layout.bar_width / 2.0,
+                    width / 2.0,
+                    width / 2.0,
                     &bar,
                 );
             }
@@ -5200,14 +5832,16 @@ impl App {
             lyric_font.set_size(13.0);
             let transition = self.lyrics_transition.eased();
             canvas.save();
-            canvas.clip_rrect(shape, skia_safe::ClipOp::Intersect, true);
+            if !mask_lyrics {
+                canvas.clip_rrect(shape, skia_safe::ClipOp::Intersect, true);
+            }
             canvas.clip_rect(
-                Rect::from_xywh(left, 45.0 + MUSIC_MODE_EXTRA_HEIGHT * music_strength, width,
-                    (normal_height - 45.0 - MUSIC_MODE_EXTRA_HEIGHT * music_strength).clamp(0.0, 45.0)),
+                Rect::from_xywh(left, 45.0 + music_height * music_strength, width,
+                    (normal_height - 45.0 - music_height * music_strength).clamp(0.0, 45.0)),
                 skia_safe::ClipOp::Intersect,
                 true,
             );
-            canvas.translate((music_shift, MUSIC_MODE_EXTRA_HEIGHT * music_strength));
+            canvas.translate((music_shift, music_height * music_strength));
             if !self.lyrics_transition.previous.is_empty() {
                 canvas.save();
                 canvas.translate((0.0, -6.0 * transition));
@@ -5296,6 +5930,19 @@ impl App {
                     enter,
                 );
                 canvas.restore();
+            }
+        }
+        self.discord_button_hit = None;
+        if discord_side > 8.0 {
+            let hit = Rect::from_xywh(left + 1.0, 11.0 + 8.0 * music_strength + music_center_offset, discord_side, 24.0);
+            canvas.save();
+            canvas.clip_rrect(shape, skia_safe::ClipOp::Intersect, true);
+            let mut glyph = hit;
+            glyph.offset((3.0 * discord_reveal, 0.0));
+            draw_button_icon(canvas, glyph, Icon::Discord, (discord_reveal * 235.0) as u8, 0.85);
+            canvas.restore();
+            if !self.expanded && discord_reveal > 0.8 && discord_target > 0.0 {
+                self.discord_button_hit = Some(hit);
             }
         }
         self.focus_hit = None;
@@ -5717,7 +6364,15 @@ impl App {
                 }
             } else if let Some(view) = self.quick_view {
                 use quick_access::Shortcut;
-                if view != Shortcut::Timer {
+                if view != Shortcut::Timer && !(view == Shortcut::Discord && self.discord_call.is_some() && !self.discord_admin_view) {
+                    let discord_title = if view == Shortcut::Discord {
+                        let channel = self.discord_call.as_ref().filter(|_| !self.discord_admin_view).map(|call| call.channel.as_str())
+                            .or_else(|| self.discord_snapshot.as_ref().filter(|snapshot| snapshot.ready)
+                                .map(|snapshot| snapshot.channel.as_str())).unwrap_or("Discord");
+                        fit_label(&label, channel, trailing_button(RIGHT, PANEL_TOP, 1).left - LEFT - CONTROL_GAP)
+                    } else {
+                        String::new()
+                    };
                     draw_label(
                         canvas,
                         &label,
@@ -5729,6 +6384,8 @@ impl App {
                             } else {
                                 "Текущий вопрос Codex"
                             }
+                        } else if view == Shortcut::Discord {
+                            &discord_title
                         } else if view == Shortcut::Files && self.downloads_view {
                             "Загрузки"
                         } else {
@@ -5739,7 +6396,7 @@ impl App {
                         } else {
                             LEFT
                         },
-                        if matches!(view, Shortcut::Files | Shortcut::ScreenMirror)
+                        if matches!(view, Shortcut::Files | Shortcut::ScreenMirror | Shortcut::Discord | Shortcut::Assistants)
                             || (view == Shortcut::Notifications && self.codex_reply_id.is_none())
                         {
                             PANEL_TOP + 21.0
@@ -5763,6 +6420,59 @@ impl App {
                             draw_label(canvas, &label, name, rect.center_x() - width / 2.0,
                                 rect.center_y() + 4.0, Color::from_argb(alpha, 235, 238, 245));
                             canvas.restore();
+                        }
+                    }
+                    Shortcut::Discord if self.discord_call.is_some() && !self.discord_admin_view => {
+                        if let Some(call) = &self.discord_call {
+                            Self::draw_discord_call(canvas, call, &label, alpha, self.page,
+                                self.discord_bot_available, &mut self.hover_regions, &mut self.buttons);
+                        }
+                    }
+                    Shortcut::Discord => {
+                        for (rect, icon) in [
+                            (trailing_button(RIGHT, PANEL_TOP, 1), if self.discord_call.is_some() { Icon::Discord } else { Icon::ScreenMirror }),
+                            (trailing_button(RIGHT, PANEL_TOP, 0), Icon::OpenExternal),
+                        ] {
+                            keycap(canvas, rect, icon, alpha, self.hover_regions.hit(rect), &mut self.buttons);
+                        }
+                        let snapshot = self.discord_snapshot.as_ref();
+                        let members = snapshot.map_or([].as_slice(), |snapshot| snapshot.members.as_slice());
+                        let pages = members.len().div_ceil(4).max(1);
+                        let page = self.page.min(pages - 1);
+                        let primary = Color::from_argb(alpha, 235, 238, 245);
+                        if members.is_empty() {
+                            let status = snapshot.map_or("Звонок не обнаружен", |snapshot| {
+                                if snapshot.ready && snapshot.status.is_empty() { "В канале никого нет" } else { snapshot.status }
+                            });
+                            draw_label(canvas, &body, status, LEFT, discord_row(0).center_y() + 5.0, text_secondary);
+                        }
+                        for (index, member) in members.iter().skip(page * 4).take(4).enumerate() {
+                            let row = discord_row(index);
+                            let mute = discord_row_button(row.right, row.top, 1);
+                            let disconnect = discord_row_button(row.right, row.top, 0);
+                            let confirm = self.discord_disconnect.as_ref().is_some_and(|(id, at)| {
+                                id == &member.id && at.elapsed() < Duration::from_secs(8)
+                            });
+                            let name = if confirm {
+                                format!("Отключить {}?", member.name)
+                            } else if member.streaming {
+                                format!("{} · В эфире", member.name)
+                            } else {
+                                member.name.clone()
+                            };
+                            let name = fit_label(&body, &name, mute.left - LEFT - CONTROL_GAP);
+                            draw_label(canvas, &body, &name, LEFT, row.center_y() + 5.0, primary);
+                            keycap(canvas, mute, if member.muted { Icon::MicrophoneMuted } else { Icon::Microphone },
+                                alpha, self.hover_regions.hit(mute), &mut self.buttons);
+                            keycap(canvas, disconnect, if confirm { Icon::Check } else { Icon::Close },
+                                alpha, self.hover_regions.hit(disconnect), &mut self.buttons);
+                        }
+                        if pages > 1 {
+                            let (previous, next) = discord_page_buttons();
+                            keycap(canvas, previous, Icon::Previous, if page > 0 { alpha } else { alpha / 3 },
+                                self.hover_regions.hit(previous), &mut self.buttons);
+                            keycap(canvas, next, Icon::Next, if page + 1 < pages { alpha } else { alpha / 3 },
+                                self.hover_regions.hit(next), &mut self.buttons);
                         }
                     }
                     Shortcut::ScreenMirror => {
@@ -6202,26 +6912,43 @@ impl App {
                             );
                         }
                     }
-                    Shortcut::Codex | Shortcut::Claude => {
-                        for (index, claude) in [false, true].into_iter().enumerate() {
-                            let shortcut = if claude { Shortcut::Claude } else { Shortcut::Codex };
-                            if self.shortcuts.hidden(shortcut) { continue; }
+                    Shortcut::Assistants => {
+                        for (index, shortcut) in self.shortcuts.assistants().enumerate() {
+                            let claude = shortcut == Shortcut::Claude;
                             let row = assistant_row(index);
-                            begin_list_row(canvas, row, alpha, self.hover_regions.hit(row), false, &mut self.buttons);
+                            let open = assistant_open_button(row);
+                            let provider = usize::from(claude);
+                            let pending = assistant_panel_requests[provider];
+                            let replyable = assistant_replyable[provider];
+                            let over_open = replyable && self.hover_regions.hit(open);
+                            begin_list_row(canvas, row, alpha, self.hover_regions.hit(row) && !over_open, false, &mut self.buttons);
                             let badge = Rect::from_xywh(row.left + 7.0, row.top + 6.0, 24.0, 24.0);
-                            draw_button_icon(canvas, badge, if claude { Icon::Claude } else { Icon::Codex }, alpha, 0.9);
-                            let title = if claude { "Claude" } else { "Codex" };
-                            let state = assistant_panel_statuses[index];
-                            let subtitle = state.map_or("Открыть", |state| state.label());
-                            let task = self.assistant_tasks.iter().find(|task| task.claude == claude);
+                            draw_button_icon(canvas, badge, if claude { Icon::Claude } else { Icon::ChatGpt }, alpha, 0.9);
+                            let title = if claude { "Claude" } else { "ChatGPT" };
+                            let state = assistant_panel_statuses[provider];
+                            let caption = if pending {
+                                if claude { "Ответить" } else if replyable { "Запрос Codex" } else { "Подтверждение Codex" }
+                            } else {
+                                state.map_or("", |state| state.label())
+                            };
+                            let status_width = text_fallback::width(&label, caption);
+                            let status_right = if replyable { open.left - CONTROL_GAP } else { open.left };
+                            let name_x = row.left + 40.0;
+                            let task = state.and_then(|_| self.assistant_tasks.iter().find(|task| task.claude == claude));
                             let name = task.filter(|task| !task.workspace.is_empty())
                                 .map_or_else(|| title.to_owned(), |task| format!("{title} · {}", task.workspace));
-                            let name = fit_label(&body, &name, row.width() - 161.0);
-                            draw_label(canvas, &body, &name, row.left + 40.0, row.top + 23.0, Color::from_argb(alpha, 235, 238, 245));
-                            let [r, g, b] = state.map_or([165, 173, 188], assistant_status_rgb);
-                            let width = text_fallback::width(&label, subtitle);
-                            draw_label(canvas, &label, subtitle, row.right - 14.0 - width, row.top + 23.0,
-                                Color::from_argb(alpha, r, g, b));
+                            let name = fit_label(&body, &name, status_right - status_width - name_x - CONTROL_GAP);
+                            draw_label(canvas, &body, &name, name_x, row.center_y() + 5.0, Color::from_argb(alpha, 235, 238, 245));
+                            if !caption.is_empty() {
+                                let [r, g, b] = state.map_or([165, 173, 188], assistant_status_rgb);
+                                draw_label(canvas, &label, caption, status_right - status_width, row.center_y() + 5.0,
+                                    Color::from_argb(alpha, r, g, b));
+                            }
+                            if replyable {
+                                keycap(canvas, open, Icon::OpenExternal, alpha, over_open, &mut self.buttons);
+                            } else {
+                                draw_button_icon(canvas, open, Icon::OpenExternal, alpha / 2, 0.8);
+                            }
                             canvas.restore();
                         }
                     }
@@ -6429,6 +7156,38 @@ impl App {
                     }
                     _ => {}
                 }
+            } else if self.settings && self.music_styles_open {
+                let primary = Color::from_argb(alpha, 235, 238, 245);
+                let back = music_style_back();
+                keycap(canvas, back, Icon::Previous, alpha, self.hover_regions.hit(back), &mut self.buttons);
+                draw_label(canvas, &body, "Режим музыки", back.right + CONTROL_GAP, back.top + 21.0, primary);
+                let off = music_style_off();
+                begin_button(canvas, off, alpha, self.hover_regions.hit(off), self.music_mode.is_none(), &mut self.buttons);
+                draw_label(canvas, &label, "Выкл.", off.center_x() - text_fallback::width(&label, "Выкл.") / 2.0,
+                    off.top + 21.0, primary);
+                canvas.restore();
+
+                let still = GradientMotion::default();
+                let mut preview = GradientMotion::default();
+                preview.step(0.0, Some(0.9), 0.0, [0.0; 9]);
+                preview.step(0.19, None, 0.0, [0.66, 0.52, 0.40, 0.38, 0.35, 0.34, 0.31, 0.26, 0.21]);
+                for (index, style) in MusicStyle::ALL.into_iter().enumerate() {
+                    let row = music_style_row(index);
+                    let selected = self.music_mode == Some(style);
+                    begin_list_row(canvas, row, alpha, self.hover_regions.hit(row), selected, &mut self.buttons);
+                    let swatch = Rect::from_xywh(row.left + 8.0, row.top + 6.0, 60.0, 20.0);
+                    canvas.save();
+                    canvas.clip_rrect(RRect::new_rect_xy(swatch, 5.0, 5.0), skia_safe::ClipOp::Intersect, true);
+                    let opacity = f32::from(alpha) / 255.0;
+                    palette.draw(canvas, swatch, &still, 0.0, opacity, style.intensity());
+                    palette.draw_effect(canvas, swatch, 5.0, &preview, 0.45, opacity, style);
+                    canvas.restore();
+                    draw_label(canvas, &body, style.label(), swatch.right + CONTROL_GAP, row.top + 21.0, primary);
+                    if selected {
+                        draw_button_icon(canvas, trailing_button(row.right, row.top, 0), Icon::Check, alpha, 0.9);
+                    }
+                    canvas.restore();
+                }
             } else if self.settings {
                 draw_settings_group(canvas, music_settings_bounds(), alpha);
                 draw_settings_group(canvas, system_settings_bounds(), alpha);
@@ -6482,7 +7241,7 @@ impl App {
                     if self.lyrics_enabled { alpha } else { (u16::from(alpha) * 2 / 3) as u8 }, 1.0);
                 canvas.restore();
                 draw_music_mode_button(canvas, mode, alpha, self.hover_regions.hit(mode_row),
-                    self.music_mode, &mut self.buttons);
+                    self.music_mode.is_some(), &mut self.buttons);
                 let notice_row = notifications_setting_row();
                 let notice_button = settings_icon_button(notice_row);
                 draw_label(canvas, &body, "Уведомления", SETTINGS_LABEL_LEFT, notice_button.top + 21.0, primary);
@@ -6555,16 +7314,16 @@ impl App {
                     &mut self.buttons,
                 );
                 if self.settings_placement_open {
-                    let clock = current_clock_text();
+                    let clock = &self.clock.text;
                     let mut preview_font = self.font.clone();
                     preview_font.set_size(15.0);
-                    let clock_width = preview_font.measure_str(&clock, None).0;
+                    let clock_width = preview_font.measure_str(clock, None).0;
                     let header = shortcut_preview_rect(settings_button());
                     let rows = extra_rows_height / SHORTCUT_ROW_STEP;
                     let preview = Rect::from_xywh(LEFT, header.top - 3.0,
                         RIGHT - LEFT, BUTTON_SIZE + 6.0 + rows * SHORTCUT_PREVIEW_STEP);
                     rounded(canvas, preview, 12.0, Color::from_argb(alpha, 6, 6, 6));
-                    draw_label(canvas, &preview_font, &clock, (W as f32 - clock_width) / 2.0, header.top + 21.0, primary);
+                    draw_label(canvas, &preview_font, clock, (W as f32 - clock_width) / 2.0, header.top + 21.0, primary);
                     draw_button_icon(canvas, header, Icon::Settings, alpha, 1.0);
                     for &(shortcut, rect) in &shortcut_layout {
                         let rect = shortcut_preview_rect(rect);
@@ -6580,12 +7339,12 @@ impl App {
                     }
                     for (index, shortcut) in quick_access::Shortcut::ALL.into_iter().enumerate() {
                         let tile = shortcut_setting_row(index, extra_rows_height);
-                        let selected = self.shortcuts.has(shortcut);
+                        let selected = self.shortcuts.in_quick_access(shortcut);
                         let eye = shortcut_visibility_button(tile);
                         let hidden = self.shortcuts.hidden(shortcut);
                         begin_list_row(
                             canvas, tile, alpha,
-                            self.hover_regions.hit(tile) && !self.hover_regions.hit(eye),
+                            self.hover_regions.hit(shortcut_quick_button(tile)),
                             false, &mut self.buttons,
                         );
                         let name = match shortcut {
@@ -6603,13 +7362,12 @@ impl App {
                             &label,
                             &name,
                             leading.right,
-                            tile.top + 21.0,
+                            tile.center_y() + 5.0,
                             Color::from_argb(item_alpha, 235, 238, 245),
                         );
-                        let icon_rect =
-                            Rect::from_xywh(eye.left - 24.0, tile.top, 24.0, tile.height());
+                        let icon_rect = shortcut_quick_button(tile);
                         let icon = if selected { Icon::Check } else { Icon::Plus };
-                        let pin_alpha = if selected { item_alpha } else { item_alpha / 2 };
+                        let pin_alpha = if selected { alpha } else { alpha / 2 };
                         let (old, t) = self.buttons.icon_transition(icon_rect, icon);
                         if old.is_some() {
                             draw_save_morph(
@@ -6660,10 +7418,7 @@ impl App {
                     };
                     keycap(canvas, rect, icon, alpha, self.hover_regions.hit(rect), &mut self.buttons);
                     let pending = match shortcut {
-                        quick_access::Shortcut::Codex => {
-                            self.codex_pending_question.is_some() || self.codex_pending_approval
-                        }
-                        quick_access::Shortcut::Claude => self.claude_pending.is_some(),
+                        quick_access::Shortcut::Assistants => assistant_hub_pending,
                         _ => false,
                     };
                     if pending {
@@ -7000,7 +7755,25 @@ impl App {
                     }
                 }
             }
+            if !self.updates.open && !self.settings && !self.windows_view && !self.devices_view && self.quick_view.is_none() {
+                let tools = secondary_shortcuts(self.shortcuts, self.notifications_enabled);
+                if !tools.is_empty() {
+                    let height = panel.height();
+                    let more = more_tools_button(height);
+                    let icon = if self.more_tools_open { Icon::ChevronUp } else { Icon::More };
+                    keycap(canvas, more, icon, alpha, self.hover_regions.hit(more), &mut self.buttons);
+                    if self.more_tools_open {
+                        for (index, shortcut) in tools.into_iter().enumerate() {
+                            let row = more_tool_row(height, index);
+                            keycap(canvas, row, shortcut_icon(shortcut), alpha, self.hover_regions.hit(row), &mut self.buttons);
+                        }
+                    }
+                }
+            }
             canvas.restore();
+        }
+        if mask_lyrics {
+            mask_lyric_capsule(canvas, shape);
         }
         self.moving |= self.buttons.moving;
         canvas.restore();
@@ -7018,6 +7791,9 @@ impl App {
         if let Some(proxy) = self.startup_proxy.take() {
             if !self.updates.is_preview() {
                 self.updates.service = Some(updates::Service::start(proxy.clone()));
+            }
+            if !self.updates.is_preview() && !self.shortcuts.hidden(quick_access::Shortcut::Discord) {
+                self.discord_local = Some(discord_local::Observer::start(proxy.clone(), self.search_tx.clone()));
             }
             let (status_rx, commands) = system_status::start(Some(proxy.clone()));
             let (media_rx, media_tx) = media::start(Some(proxy.clone()));
@@ -7090,6 +7866,20 @@ impl ApplicationHandler for App {
         self.window.as_ref().unwrap().request_redraw();
     }
     fn user_event(&mut self, _: &ActiveEventLoop, _: ()) {
+        let next = self.discord_local.as_ref().and_then(discord_local::Observer::call);
+        if self.discord_call.is_some() != next.is_some() {
+            discord_local::trace(if next.is_some() { "UI received call" } else { "UI cleared call" });
+        }
+        self.discord_call = next;
+        if self.quick_view == Some(quick_access::Shortcut::Discord) {
+            let next = self.discord.as_ref().map(discord::Service::snapshot);
+            if let Some(snapshot) = next.as_ref().filter(|snapshot| snapshot.ready && !snapshot.status.is_empty()) {
+                if self.discord_snapshot.as_ref().is_none_or(|old| old.status != snapshot.status) {
+                    self.search_status = Some((snapshot.status.into(), Instant::now()));
+                }
+            }
+            self.discord_snapshot = next;
+        }
         if self.airplay.as_ref().is_some_and(|receiver| !receiver.ready()) {
             self.update_airplay_state();
         }
@@ -7166,7 +7956,8 @@ impl ApplicationHandler for App {
                 }
             }
             WindowEvent::MouseWheel { delta, .. }
-                if !self.expanded && self.opening.value == 0.0 && self.hovered && !self.file_hover =>
+                if !self.expanded && self.opening.value == 0.0 && self.hovered && !self.file_hover
+                    && !self.shortcuts.hidden(quick_access::Shortcut::Volume) =>
             {
                 let steps = match delta {
                     winit::event::MouseScrollDelta::LineDelta(_, y) => y,
@@ -7260,6 +8051,12 @@ impl ApplicationHandler for App {
                         }
                         self.kick();
                     }
+                    return;
+                }
+                if !self.expanded && self.discord_button_hit.is_some_and(|rect| contains(rect, self.cursor)) {
+                    self.expanded = true;
+                    self.activate_shortcut(quick_access::Shortcut::Discord);
+                    self.kick();
                     return;
                 }
                 if !self.expanded && self.focus_hit.is_some_and(|rect| contains(rect, self.cursor)) {
@@ -7408,6 +8205,7 @@ impl ApplicationHandler for App {
                     }
                     self.close_codex_reply();
                     self.settings = !self.settings;
+                    self.music_styles_open = false;
                     self.devices_view = false;
                     self.windows_view = false;
                     self.quick_view = None;
@@ -7513,6 +8311,16 @@ impl ApplicationHandler for App {
                                     break;
                                 }
                             }
+                        }
+                    } else if self.settings && self.music_styles_open {
+                        if contains(music_style_back(), self.cursor) {
+                            self.music_styles_open = false;
+                        } else if contains(music_style_off(), self.cursor) {
+                            self.set_music_mode(None);
+                        } else if let Some(style) = MusicStyle::ALL.into_iter().enumerate()
+                            .find_map(|(index, style)| contains(music_style_row(index), self.cursor).then_some(style))
+                        {
+                            self.set_music_mode(Some(style));
                         }
                     } else if self.settings {
                         let (settings_shortcuts, extra_rows_height) = self.shortcut_layout();
@@ -7626,6 +8434,31 @@ impl ApplicationHandler for App {
                             );
                             if contains(shortcut_visibility_button(tile), self.cursor) {
                                 let changed = self.shortcuts.toggle_hidden(shortcut);
+                                if !changed {
+                                    self.search_status = Some(("Не удалось изменить видимость функции".into(), Instant::now()));
+                                }
+                                if changed && shortcut == quick_access::Shortcut::Notifications
+                                    && self.shortcuts.hidden(shortcut)
+                                {
+                                    self.clear_notification_banner();
+                                }
+                                if changed && shortcut == quick_access::Shortcut::ScreenTranslate
+                                    && self.shortcuts.hidden(shortcut)
+                                {
+                                    screen_translation::stop_live();
+                                }
+                                if changed && shortcut == quick_access::Shortcut::Discord {
+                                    if self.shortcuts.hidden(shortcut) {
+                                        self.discord_local = None;
+                                        self.discord_call = None;
+                                        self.discord = None;
+                                        self.discord_snapshot = None;
+                                    } else {
+                                        self.discord_local = Some(discord_local::Observer::start(
+                                            self.search_proxy.clone(), self.search_tx.clone(),
+                                        ));
+                                    }
+                                }
                                 if changed && shortcut == quick_access::Shortcut::Clipboard {
                                     let enabled = !self.shortcuts.hidden(shortcut);
                                     self.clipboard_enabled.store(enabled, Ordering::Relaxed);
@@ -7638,21 +8471,24 @@ impl ApplicationHandler for App {
                                     self.stop_airplay();
                                 }
                                 if changed
-                                    && shortcut == quick_access::Shortcut::Claude
+                                    && shortcut == quick_access::Shortcut::Assistants
                                     && self.shortcuts.hidden(shortcut)
                                 {
                                     if let Some((request, _)) = self.claude_pending.take() {
                                         let _ = request.reply.send(None);
                                     }
                                 }
-                            } else if self.shortcuts.toggle(shortcut)
-                                && shortcut == quick_access::Shortcut::Windows
-                                && !self.shortcuts.has(shortcut)
-                            {
-                                self.refresh_windows();
+                            } else if contains(shortcut_quick_button(tile), self.cursor) {
+                                if !self.shortcuts.toggle_quick_access(shortcut) {
+                                    self.search_status = Some(("Не удалось изменить быстрый доступ".into(), Instant::now()));
+                                } else if shortcut == quick_access::Shortcut::Windows
+                                    && !self.shortcuts.in_quick_access(shortcut)
+                                {
+                                    self.refresh_windows();
+                                }
                             }
                         } else if contains(music_setting_rows().1, self.cursor) {
-                            self.toggle_music_mode();
+                            self.music_styles_open = true;
                         } else if contains(music_setting_rows().0, self.cursor) {
                             let next = !self.lyrics_enabled;
                             if lyrics::set_enabled(next) {
@@ -7686,6 +8522,9 @@ impl ApplicationHandler for App {
                                         self.search_busy.clone(),
                                     );
                                 }
+                            }
+                            Shortcut::Discord => {
+                                self.click_discord();
                             }
                             Shortcut::ScreenMirror => {
                                 if contains(airplay_power_button(), self.cursor) {
@@ -7933,18 +8772,22 @@ impl ApplicationHandler for App {
                                     }
                                 }
                             }
-                            Shortcut::Codex | Shortcut::Claude => {
-                                for (index, claude) in [false, true].into_iter().enumerate() {
-                                    let shortcut = if claude { Shortcut::Claude } else { Shortcut::Codex };
-                                    if !self.shortcuts.hidden(shortcut) && contains(assistant_row(index), self.cursor) {
-                                        if !claude && self.codex_pending_question.is_some() {
-                                            self.activate_shortcut(quick_access::Shortcut::Codex);
-                                        } else if claude && self.claude_pending.is_some() {
-                                            self.activate_shortcut(quick_access::Shortcut::Claude);
-                                        } else {
-                                            self.open_assistant(claude);
-                                        }
+                            Shortcut::Assistants => {
+                                for (index, shortcut) in self.shortcuts.assistants().enumerate() {
+                                    let row = assistant_row(index);
+                                    if !contains(row, self.cursor) { continue; }
+                                    let claude = shortcut == Shortcut::Claude;
+                                    let request_ready = !self.shortcuts.hidden(shortcut) && if claude {
+                                        self.claude_pending.is_some()
+                                    } else {
+                                        self.codex_pending_question.is_some()
+                                    };
+                                    if request_ready && !contains(assistant_open_button(row), self.cursor) {
+                                        self.activate_shortcut(shortcut);
+                                    } else {
+                                        self.open_assistant(claude);
                                     }
+                                    break;
                                 }
                             }
                             Shortcut::Timer => {
@@ -8027,6 +8870,7 @@ impl ApplicationHandler for App {
                             }
                             _ => {}
                         }
+                    } else if self.click_more_tools(panel.height()) {
                     } else if panel.inline_windows && y >= panel.content_height() {
                         if panel.windows_count > 2 && y >= panel.inline_windows_footer() {
                             let (previous, next) = page_buttons(panel.inline_windows_footer());
@@ -8298,7 +9142,7 @@ impl ApplicationHandler for App {
                 && self.compact_feedback.as_ref().is_some_and(|feedback| {
                     matches!(feedback.kind, CompactFeedbackKind::Downloading(_))
                 });
-            let music_animating = !self.reduce && self.music_mode
+            let music_animating = !self.reduce && self.music_mode.is_some()
                 && !self.shortcuts.hidden(quick_access::Shortcut::Music)
                 && self.track.as_ref().is_some_and(|track| track.playing)
                 && ((!self.expanded && self.file_hover_visibility.value < 0.999
@@ -8586,6 +9430,63 @@ mod layout_tests {
     }
 
     #[test]
+    fn lyric_capsule_keeps_antialiased_corners_inside_the_native_region() {
+        #[link(name = "gdi32")]
+        extern "system" { fn PtInRegion(region: H, x: i32, y: i32) -> i32; }
+
+        for scale in [0.72, 1.0, 1.25, 1.5, 2.0, 2.5] {
+            for (width, height) in [(279.25, 66.5), (340.0, 94.0), (374.0, 122.0)] {
+                let left = (W as f32 - width) / 2.0;
+                let rect = Rect::from_xywh(left, 0.0, width, height);
+                let radius = 29.0;
+                let shape = RRect::new_rect_xy(rect, radius, radius);
+                let size = ((W as f32 * scale).ceil() as i32, ((height + 4.0) * scale).ceil() as i32);
+                let mut surface = skia_safe::surfaces::raster_n32_premul(size).unwrap();
+                let canvas = surface.canvas();
+                canvas.clear(Color::TRANSPARENT);
+                canvas.scale((scale, scale));
+                let mut fill = Paint::default();
+                fill.set_color(Color::BLACK);
+                let mut background = rect;
+                background.outset((1.0, 1.0));
+                canvas.draw_rect(background, &fill);
+                fill.set_color(Color::from_rgb(105, 50, 165));
+                canvas.draw_rect(rect, &fill);
+                mask_lyric_capsule(canvas, shape);
+
+                let stride = size.0 as usize * 4;
+                let mut pixels = vec![0u8; stride * size.1 as usize];
+                let info = skia_safe::ImageInfo::new_n32_premul(size, None);
+                assert!(surface.read_pixels(&info, &mut pixels, stride, (0, 0)));
+
+                let outline = IslandShape::scaled(left, width, height, radius, scale);
+                let region = make_island_region(outline.window_region(true));
+                assert!(!region.is_null());
+                let (center_x, center_y) = outline.sample_point();
+                let mut partial = 0;
+                let mut clipped = 0;
+                for (y, row) in pixels.chunks_exact(stride).enumerate() {
+                    for (x, pixel) in row.chunks_exact(4).enumerate() {
+                        if pixel[3] > 0 && unsafe { PtInRegion(region, x as i32, y as i32) } == 0 {
+                            clipped += 1;
+                        }
+                        if (1..255).contains(&pixel[3]) {
+                            partial += 1;
+                        }
+                    }
+                }
+                unsafe { DeleteObject(region); }
+                assert_eq!(clipped, 0, "native region cut the Skia coverage at {scale} scale");
+                assert!(partial > 20);
+                assert_eq!(pixels[(center_y as usize) * stride + (center_x as usize) * 4 + 3], 255);
+                let corner_x = (left * scale).ceil() as usize;
+                assert_eq!(pixels[corner_x * 4 + 3], 0);
+                assert!(pixels[stride * (size.1 as usize - 1)..].iter().all(|&channel| channel == 0));
+            }
+        }
+    }
+
+    #[test]
     fn window_region_matches_collapsed_and_expanded_shapes() {
         #[link(name = "gdi32")]
         extern "system" {
@@ -8594,7 +9495,7 @@ mod layout_tests {
         for scale in [0.72, 1.0, 1.25, 1.5, 2.0, 2.5] {
             for (left, width, height, radius) in [(120.0, 240.0, 46.0, 23.0), (40.25, 399.5, 399.7, 30.0)] {
                 let shape = IslandShape::scaled(left, width, height, radius, scale);
-                let bounds = shape.window_region();
+                let bounds = shape.window_region(false);
                 let region = make_island_region(bounds);
                 assert!(!region.is_null());
                 let (x, y) = shape.sample_point();
@@ -9155,7 +10056,7 @@ mod layout_tests {
         for lyrics in [0.0, 1.0] {
             let header = 46.0 + MUSIC_MODE_EXTRA_HEIGHT;
             let card = compact_feedback_bounds(MUSIC_MODE_WIDTH, header + 48.0 * lyrics, 1.0, false);
-            let media = music_mode_layout(compact_media_layout(lyrics, MUSIC_MODE_WIDTH, 55.0), 1.0);
+            let media = music_mode_layout(compact_media_layout(lyrics, MUSIC_MODE_WIDTH, 55.0), 1.0, 0.0, MUSIC_TEXT_MAX_WIDTH);
             for side in [-1, 1] {
                 let (base, left, with_file, total) =
                     island_geometry(MUSIC_MODE_WIDTH, 1.0, side, DOWNLOAD_SIDE_WIDTH);
@@ -9205,15 +10106,44 @@ mod layout_tests {
     }
 
     #[test]
+    fn music_styles_migrate_and_fit_the_capsule() {
+        assert_eq!(decode_music_mode(None, true), Some(MusicStyle::Classic));
+        assert_eq!(decode_music_mode(None, false), None);
+        assert_eq!(decode_music_mode(Some(0), true), None);
+        assert_eq!(decode_music_mode(Some(5), false), Some(MusicStyle::Spectrum));
+        let mut previous_width = 0.0;
+        for (index, style) in MusicStyle::ALL.into_iter().enumerate() {
+            let intensity = style.intensity();
+            let width = MUSIC_MODE_WIDTH + MUSIC_STYLE_EXTRA_WIDTH * intensity;
+            let height = 46.0 + MUSIC_MODE_EXTRA_HEIGHT + MUSIC_STYLE_EXTRA_HEIGHT * intensity;
+            let layout = music_mode_layout(compact_media_layout(1.0, width, 130.0), 1.0, intensity, MUSIC_TEXT_MAX_WIDTH);
+            assert!(width > previous_width);
+            assert!(layout.center_y + (34.0 + layout.cover_extra) / 2.0 < height);
+            assert!(layout.bar_start + 8.0 * layout.bar_gap + layout.bar_width < (W as f32 + width) / 2.0 - 8.0);
+            let menu_row = music_style_row(index);
+            assert!(menu_row.bottom < music_style_menu_height());
+            assert!(menu_row.top > music_style_off().bottom);
+            if index > 0 { assert!(music_style_row(index - 1).bottom < menu_row.top); }
+            previous_width = width;
+        }
+    }
+
+    #[test]
     fn music_mode_keeps_artwork_text_wave_and_controls_separate() {
-        let layout = music_mode_layout(compact_media_layout(1.0, MUSIC_MODE_WIDTH, 130.0), 1.0);
+        let layout = music_mode_layout(compact_media_layout(1.0, MUSIC_MODE_WIDTH, 130.0), 1.0, 0.0, MUSIC_TEXT_MAX_WIDTH);
         let cover_radius = 27.5;
         let left = (W as f32 - MUSIC_MODE_WIDTH) / 2.0;
         assert!(layout.cover_center_x - cover_radius >= left + 8.0);
         assert!(layout.cover_center_x + cover_radius < 143.0);
-        assert!(143.0 + 158.0 < layout.bar_start);
+        assert!(MUSIC_TEXT_LEFT + MUSIC_TEXT_MAX_WIDTH + COMPACT_MEDIA_GAP <= layout.bar_start - SPECTRUM_REVEAL_SHIFT);
         assert!(layout.bar_start + 8.0 * layout.bar_gap + layout.bar_width < left + MUSIC_MODE_WIDTH - 12.0);
         assert!(layout.center_y + cover_radius < 46.0 + MUSIC_MODE_EXTRA_HEIGHT);
+        let short = music_mode_layout(compact_media_layout(1.0, MUSIC_MODE_WIDTH, 130.0), 1.0, 0.0, 84.0);
+        assert!((short.bar_gap - layout.bar_gap) * 8.0 > 20.0);
+        assert_eq!(short.bar_start + 8.0 * short.bar_gap + short.bar_width,
+            layout.bar_start + 8.0 * layout.bar_gap + layout.bar_width);
+        assert_eq!(spectrum_bar_count(8.0 * short.bar_gap + short.bar_width), audio_meter::VISUAL_BANDS);
+        assert_eq!(spectrum_bar_count(45.0), 9);
     }
 
     #[test]
@@ -9457,7 +10387,7 @@ mod layout_tests {
                 MUSIC_MODE_WIDTH, 1.0, side, DOWNLOAD_SIDE_WIDTH + FOCUS_SIDE_WIDTH,
             );
             let right = left + width;
-            let media = music_mode_layout(compact_media_layout(1.0, MUSIC_MODE_WIDTH, 58.0), 1.0);
+            let media = music_mode_layout(compact_media_layout(1.0, MUSIC_MODE_WIDTH, 58.0), 1.0, 0.0, MUSIC_TEXT_MAX_WIDTH);
             let focus = compact_focus_bounds(right, 1.0, 58.0, &media, 1.0);
             let file = compact_file_chip(left, file_width, side, 1.0);
             let card = compact_feedback_bounds(380.0, 110.0, 1.0, false);
@@ -9506,6 +10436,65 @@ mod layout_tests {
         assert_eq!(claude_request_route(false, true, false, true), Return);
         assert_eq!(claude_request_route(true, true, false, false), Return);
         assert_eq!(claude_request_route(false, false, false, false), Return);
+    }
+
+    #[test]
+    fn discord_title_controls_and_members_fit_in_the_compact_panel() {
+        for has_bot in [false, true] {
+            let title = discord_call_title(has_bot);
+            let button_count = if has_bot { 5 } else { 4 };
+            assert!(title.width() >= 120.0);
+            assert_eq!(title.right + CONTROL_GAP, trailing_button(RIGHT, PANEL_TOP, button_count - 1).left);
+            assert_eq!(title.bottom + CONTROL_GAP, discord_row(0).top);
+            for index in 1..button_count {
+                let left = trailing_button(RIGHT, PANEL_TOP, index);
+                let right = trailing_button(RIGHT, PANEL_TOP, index - 1);
+                assert_eq!(right.left - left.right, CONTROL_GAP);
+            }
+        }
+        for count in 1..=PAGE_SIZE {
+            assert_eq!(discord_height(count), discord_row(count - 1).bottom + PANEL_BOTTOM_PAD);
+        }
+        let (previous, next) = discord_page_buttons();
+        assert_eq!(previous.top - discord_row(PAGE_SIZE - 1).bottom, DISCORD_ROW_GAP);
+        assert_eq!(discord_height(PAGE_SIZE + 1), next.bottom + PANEL_BOTTOM_PAD);
+        assert_eq!(discord_elapsed("2 часа, 32 минуты, 4 секунды").as_deref(), Some("2:32:04"));
+        assert_eq!(discord_elapsed("5 minutes, 7 seconds").as_deref(), Some("05:07"));
+        let svg = include_str!("../assets/discord-icon.svg");
+        let (_, tail) = svg.split_once(" d=\"").unwrap();
+        let data = tail.split_once('"').unwrap().0;
+        assert!(skia_safe::Path::from_svg(data).is_some());
+        assert_eq!(svg.matches("<path ").count(), 1);
+        assert!(svg.contains("fill=\"white\"") && !svg.contains("<rect"));
+    }
+
+    #[test]
+    fn more_tools_keep_quick_settings_separate_and_fit_the_panel() {
+        let hidden = quick_access::Shortcut::ScreenMirror;
+        let mut shortcuts = quick_access::Shortcuts::benchmark(hidden.mask());
+        shortcuts.benchmark_hide_quick(hidden);
+        assert!(shortcuts.has(hidden));
+        assert!(!shortcuts.hidden(hidden));
+        assert!(!ordered_shortcuts(&quick_access::Shortcut::ALL, shortcuts, true).contains(&hidden));
+        assert!(secondary_shortcuts(shortcuts, true).contains(&hidden));
+        shortcuts.benchmark_hide_feature(hidden);
+        assert!(!secondary_shortcuts(shortcuts, true).contains(&hidden));
+
+        let count = quick_access::Shortcut::DEFAULT_QUICK.len();
+        let panel = Panel {
+            brightness: true, sessions: 12, media: true, master: true, mixer_visible: true,
+            inline_windows: true, windows_count: 12, shortcut_offset: SHORTCUT_ROW_STEP,
+        };
+        let base = panel.height();
+        assert!(more_tools_height(base, count, true) < HT as f32);
+        for index in 0..count {
+            let item = more_tool_row(base, index);
+            assert!(item.left >= LEFT && item.right <= RIGHT);
+        }
+        assert!(more_tools_button(base).bottom < more_tool_row(base, 0).top);
+        assert_eq!(more_tools_height(base, 0, true), base);
+        let tile = shortcut_setting_row(0, 0.0);
+        assert_eq!(shortcut_quick_button(tile).right, shortcut_visibility_button(tile).left);
     }
 
     #[test]

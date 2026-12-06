@@ -289,7 +289,7 @@ impl Workloads {
         app.lyrics_visibility = Motion::default();
         app.lyric_line_visibility = Motion::default();
         app.lyrics_transition = LyricTransition::default();
-        app.music_mode = false;
+        app.music_mode = None;
         app.music_mode_visibility = Motion::default();
         app.media_visibility = Motion::default();
         app.backdrop_visibility = Motion::default();
@@ -355,7 +355,7 @@ impl Workloads {
             app.blurred_cover = blurred_cover(&image);
             app.cover_palette = Palette::from_cover(app.cover.as_ref());
             app.previous_palette = app.cover_palette;
-            app.music_mode = mode;
+            app.music_mode = mode.then_some(crate::MusicStyle::Classic);
             if with_lyrics {
                 let query = media_lyrics_query(&item).unwrap();
                 app.lyrics_enabled = true;
@@ -659,7 +659,7 @@ impl Workloads {
             "assistant_status",
             |app| {
                 app.expanded = true;
-                app.quick_view = Some(Shortcut::Codex);
+                app.quick_view = Some(Shortcut::Assistants);
                 app.assistant_tasks = vec![
                     assistant_status::benchmark_task(false, assistant_status::State::Working),
                     assistant_status::benchmark_task(true, assistant_status::State::Waiting),
