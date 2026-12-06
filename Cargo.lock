@@ -2465,7 +2465,7 @@ dependencies = [
 
 [[package]]
 name = "window-island"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "base64 0.22.1",
  "futures",
@@ -2485,6 +2485,7 @@ dependencies = [
  "wasapi",
  "windows",
  "windows-core",
+ "windows-future",
  "winit",
  "winreg",
  "wmi",

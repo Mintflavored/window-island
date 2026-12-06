@@ -245,6 +245,37 @@ fn trusted_download(url: &Url) -> bool {
         )
 }
 
+fn request_download(agent: &ureq::Agent, url: &Url) -> Result<ureq::Response, &'static str> {
+    let request = || agent.get(url.as_str()).set("User-Agent", "Window-Island-Updater").call();
+    let mut result = request();
+    for delay in [250, 750] {
+        let retry = match &result {
+            Err(ureq::Error::Transport(error)) => matches!(error.kind(),
+                ureq::ErrorKind::ConnectionFailed | ureq::ErrorKind::Dns
+                    | ureq::ErrorKind::Io | ureq::ErrorKind::BadStatus),
+            Err(ureq::Error::Status(status, _)) => matches!(status, 408 | 500 | 502 | 503 | 504),
+            Ok(_) => false,
+        };
+        if !retry {
+            break;
+        }
+        thread::sleep(Duration::from_millis(delay));
+        result = request();
+    }
+    result.map_err(|error| {
+        let detail = match &error {
+            ureq::Error::Status(status, _) => format!("HTTP {status}"),
+            ureq::Error::Transport(error) => format!("{:?}", error.kind()),
+        };
+        // Log the host and failure class without the signed query in CDN redirects.
+        super::log_island_exit(
+            &format!("update download from {} failed: {detail}", url.host_str().unwrap_or_default()),
+            None,
+        );
+        "Не удалось скачать обновление"
+    })
+}
+
 fn download_response(release: &Release) -> Result<ureq::Response, &'static str> {
     let mut url =
         Url::parse(&release.installer_url()).map_err(|_| "Ссылка на обновление повреждена")?;
@@ -253,11 +284,7 @@ fn download_response(release: &Release) -> Result<ureq::Response, &'static str> 
         if !trusted_download(&url) {
             break;
         }
-        let response = agent
-            .get(url.as_str())
-            .set("User-Agent", "Window-Island-Updater")
-            .call()
-            .map_err(|_| "Не удалось скачать обновление")?;
+        let response = request_download(&agent, &url)?;
         match response.status() {
             200 => return Ok(response),
             301 | 302 | 303 | 307 | 308 => {

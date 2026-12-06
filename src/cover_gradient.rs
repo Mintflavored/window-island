@@ -131,12 +131,14 @@ impl GradientMotion {
 pub(super) struct Palette {
     background: Accent,
     accents: [Accent; 2],
+    spectrum: Accent,
 }
 
 impl Palette {
     pub const NEUTRAL: Self = Self {
         background: [76.0; 3],
         accents: [[190.0; 3], [122.0; 3]],
+        spectrum: [202.0; 3],
     };
 
     pub fn from_cover(image: Option<&skia_safe::Image>) -> Self {
@@ -191,26 +193,41 @@ impl Palette {
         let candidates: Vec<_> = buckets.into_iter().filter(|bin| bin.weight > 0.0)
             .map(|bin| (bin.sum.map(|sum| sum / bin.weight), bin.weight))
             .collect();
-        let base_score = |color: Accent, coverage: f32| coverage * (0.45 + 0.55 * chroma(color));
-        let Some(&(background, coverage)) = candidates.iter().max_by(|a, b| {
+        // Nearby shades support the same color even when they fall into different bins.
+        let supported: Vec<_> = candidates.iter().map(|&(color, _)| {
+            let mut coverage = 0.0;
+            let mut sum = [0.0; 3];
+            for &(neighbor, area) in &candidates {
+                let weight = area * (1.0 - smooth(18.0, 60.0, distance(color, neighbor)));
+                coverage += weight;
+                for (sum, channel) in sum.iter_mut().zip(neighbor) {
+                    *sum += channel * weight;
+                }
+            }
+            (sum.map(|channel| channel / coverage), coverage)
+        }).collect();
+        let base_score = |color: Accent, area: f32| area * (0.74 + 0.26 * chroma(color));
+        let Some(&(background, coverage)) = supported.iter().max_by(|a, b| {
             base_score(a.0, a.1).total_cmp(&base_score(b.0, b.1))
         }) else {
             return Self::NEUTRAL;
         };
 
-        let choose_accent = |references: &[Accent]| candidates.iter()
-            .filter(|(_, area)| *area >= (coverage * 0.06).max(1.0))
-            .map(|&(color, area)| {
-                let color = brighten(color);
-                let separation = references.iter().map(|other| distance(color, *other))
+        let min_coverage = (coverage * 0.065).max(1.0);
+        let choose_accent = |references: &[Accent]| supported.iter()
+            .filter_map(|&(source, area)| {
+                let color = brighten(source);
+                let separation = references.iter().map(|other| tint_distance(color, *other))
                     .fold(f32::INFINITY, f32::min);
-                let score = area * (0.35 + 0.65 * chroma(color))
-                    * (0.70 + 0.30 * (separation / 165.0).min(1.0));
-                (color, separation, score)
+                if area < min_coverage || separation < 52.0 {
+                    return None;
+                }
+                let score = area.sqrt() * (0.32 + 0.68 * smooth(0.06, 0.55, chroma(color)))
+                    * (0.82 + 0.18 * smooth(52.0, 160.0, separation));
+                Some((color, score))
             })
-            .filter(|(_, separation, _)| *separation >= 58.0)
-            .max_by(|a, b| a.2.total_cmp(&b.2))
-            .map(|(color, _, _)| color);
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(color, _)| color);
 
         let base_tone = brighten(background);
         let first = choose_accent(&[base_tone]);
@@ -223,18 +240,40 @@ impl Palette {
                 [base_tone, soft.map(|channel| channel * 0.68)]
             }
         };
-        Self { background, accents }
+        let spectrum = supported.iter().copied()
+            .filter(|(_, area)| *area >= min_coverage)
+            .max_by(|a, b| {
+                let score = |(color, area): (Accent, f32)| {
+                    area.sqrt() * (0.08 + 0.92 * smooth(0.06, 0.65, chroma(color)))
+                };
+                score(*a).total_cmp(&score(*b))
+            })
+            .map_or(background, |(color, _)| color);
+        Self { background, accents, spectrum }
     }
 
     pub fn blend(self, to: Self, amount: f32) -> Self {
         Self {
             background: mix(self.background, to.background, amount),
             accents: std::array::from_fn(|i| mix(self.accents[i], to.accents[i], amount)),
+            spectrum: mix(self.spectrum, to.spectrum, amount),
         }
     }
 
     pub fn primary(self) -> Accent {
         self.accents[0]
+    }
+
+    pub fn spectrum_tint(self) -> Accent {
+        // Use the available headroom in the cover hue before adding any neutral light.
+        let gain = (204.0 / luma(self.spectrum).max(1.0))
+            .min(255.0 / peak(self.spectrum).max(1.0))
+            .max(1.0);
+        lift_luma(self.spectrum.map(|channel| channel * gain), 204.0)
+    }
+
+    fn highlight_accents(self) -> [Accent; 2] {
+        [lift_luma(self.accents[0], 193.0), lift_luma(self.accents[1], 176.0)]
     }
 
     pub fn draw(self, canvas: &Canvas, bounds: Rect, motion: &GradientMotion, pulse: f32, opacity: f32, intensity: f32) {
@@ -255,24 +294,25 @@ impl Palette {
             (0.14 + 0.15 * t.sin(), 0.33 + 0.28 * (2.0 * t + 0.6).cos(), 0.65, 1.12, 0.67),
             (0.87 - 0.13 * (t + 0.8).cos(), 0.61 - 0.29 * (2.0 * t).sin(), 0.63, 1.14, 0.62),
         ];
-        let accents = self.accents.map(|color| {
-            let limit = ((190.0 + 45.0 * intensity) / peak(color).max(1.0)).min(1.0);
-            let gain = 1.0 + 0.23 * intensity;
-            mix(color.map(|channel| (channel * limit * gain).min(255.0)), background, 0.16 - 0.08 * intensity)
+        let base_tint = lift_luma(self.background, 104.0);
+        let accents: [Accent; 2] = std::array::from_fn(|index| {
+            // The dominant glow sets the tone; the other is a quieter counterpoint.
+            let accent = self.accents[index];
+            let vivid = smooth(0.10, 0.66, chroma(accent));
+            let base_mix = (0.20 + 0.08 * index as f32) * (1.0 - 0.72 * vivid);
+            let color = mix(accent, base_tint, base_mix);
+            let target = [144.0, 97.0][index] + [24.0, 17.0][index] * intensity
+                + [11.0, 3.0][index] * vivid;
+            let ceiling = 230.0 + 25.0 * vivid;
+            let gain = (target / luma(color).max(1.0)).min(ceiling / peak(color).max(1.0));
+            color.map(|channel| channel * gain)
         });
         for (color, (x, y, width, height, gain)) in accents.into_iter().zip(lobes) {
             let gain = opacity * gain * (1.0 + 0.32 * intensity + (0.12 + 0.22 * intensity) * pulse
                 + 0.11 * bass + 0.16 * highs);
             let span = 1.0 + 0.26 * intensity + 0.13 * bass;
             let position = (x + 0.05 * mids * (t + x).sin(), y + 0.08 * mids * (t + y).cos());
-            glow(canvas, bounds, &mut paint, position, (width * span, height * span), color, gain);
-        }
-
-        if intensity > 0.40 {
-            let gain = opacity * (intensity - 0.40) * (0.34 + 0.28 * pulse + 0.31 * highs);
-            let center = (0.5 + 0.24 * (t + 0.7).sin(), 0.18 + 0.16 * (2.0 * t).cos());
-            glow(canvas, bounds, &mut paint, center, (0.49, 0.82),
-                mix(accents[0], accents[1], 0.55), gain);
+            glow(canvas, bounds, &mut paint, position, (width * span, height * span), color, gain.min(opacity * 0.88));
         }
 
         for (index, ripple) in motion.ripples.iter().enumerate() {
@@ -301,6 +341,7 @@ impl Palette {
         let MusicEnergy { bass, mids, highs } = motion.energy;
         let mut paint = Paint::default();
         paint.set_anti_alias(true);
+        let highlights = Self { accents: self.highlight_accents(), ..self };
         match style {
             MusicStyle::Classic => {}
             MusicStyle::Glow => {
@@ -316,9 +357,9 @@ impl Palette {
                 let length = measure.length();
                 paint.set_style(skia_safe::PaintStyle::Stroke);
                 paint.set_stroke_width(1.25);
-                paint.set_color(effect_color(mix(self.accents[0], self.accents[1], 0.5), alpha * (0.15 + 0.15 * bass)));
+                paint.set_color(effect_color(mix(highlights.accents[0], highlights.accents[1], 0.5), alpha * (0.15 + 0.15 * bass)));
                 canvas.draw_path(&contour, &paint);
-                for (index, color) in self.accents.into_iter().enumerate() {
+                for (index, color) in highlights.accents.into_iter().enumerate() {
                     let distance = (motion.phase + 0.5 * index as f32).fract() * length;
                     let Some((point, _)) = measure.pos_tan(distance) else { continue };
                     let highlight = mix(color, [248.0; 3], 0.26);
@@ -343,9 +384,9 @@ impl Palette {
                     }
                 }
             }
-            MusicStyle::Pulse => self.draw_pulse(canvas, bounds, motion, alpha, &mut paint),
-            MusicStyle::Wave => self.draw_wave(canvas, bounds, motion, pulse, alpha, &mut paint),
-            MusicStyle::Spectrum => self.draw_spectrum(canvas, bounds, motion, pulse, alpha, &mut paint),
+            MusicStyle::Pulse => highlights.draw_pulse(canvas, bounds, motion, alpha, &mut paint),
+            MusicStyle::Wave => highlights.draw_wave(canvas, bounds, motion, pulse, alpha, &mut paint),
+            MusicStyle::Spectrum => highlights.draw_spectrum(canvas, bounds, motion, pulse, alpha, &mut paint),
         }
     }
 
@@ -473,18 +514,22 @@ impl Palette {
             let step = (phase + layer as f32 * 2.1).sin() * 0.16;
             let colors = [
                 effect_color(accent, 0.0),
-                effect_color(mix(accent, other, 0.12), alpha * opacity * (0.20 + 0.35 * bass)),
-                effect_color(mix(other, [245.0; 3], 0.22 * highs), alpha * opacity * (0.19 + 0.33 * mids)),
+                effect_color(mix(accent, other, 0.12), alpha * opacity * (0.35 + 0.39 * bass)),
+                effect_color(mix(other, [245.0; 3], 0.22 * highs), alpha * opacity * (0.32 + 0.39 * mids)),
+                effect_color(other, alpha * opacity * (0.16 + 0.16 * mids)),
                 effect_color(accent, 0.0),
             ];
-            let stops = [0.0, 0.28 + step, 0.68 + step, 1.0];
+            // Let the ribbon continue behind the spectrum with less fill on the right.
+            let stops = [0.0, 0.28 + step, 0.53 + 0.50 * step, 0.76, 1.0];
             if let Some(shader) = gradient_shader::linear(((bounds.left, baseline), (bounds.right, baseline)),
                 colors.as_slice(), stops.as_slice(), TileMode::Clamp, None, None)
             {
                 paint.set_color(Color::WHITE);
                 paint.set_shader(shader);
                 paint.set_style(skia_safe::PaintStyle::Fill);
+                paint.set_alpha(136);
                 canvas.draw_path(&ribbon, paint);
+                paint.set_alpha(255);
                 paint.set_style(skia_safe::PaintStyle::Stroke);
                 paint.set_stroke_width(0.85 + 0.65 * highs);
                 canvas.draw_path(&edge, paint);
@@ -534,21 +579,22 @@ impl Palette {
     pub fn draw_spotlights(self, canvas: &Canvas, capsule: Rect, radius: f32, motion: &GradientMotion, pulse: f32, opacity: f32) {
         let phase = motion.phase * std::f32::consts::TAU;
         let MusicEnergy { bass, mids, highs } = motion.energy;
-        for (index, accent) in self.accents.into_iter().enumerate() {
+        let highlights = Self { accents: self.highlight_accents(), ..self };
+        for (index, accent) in highlights.accents.into_iter().enumerate() {
             let side = if index == 0 { -1.0 } else { 1.0 };
             let origin = (capsule.center_x() + side * capsule.width() * 0.23, capsule.bottom - 9.0);
             let angle = beam_angle(side, phase, mids);
             let length = 150.0 + 30.0 * pulse + 47.0 * bass + 14.0 * (phase + side).cos();
             draw_beam(canvas, origin, angle, length, Beam {
                 color: accent,
-                edge: self.accents[1 - index],
+                edge: highlights.accents[1 - index],
                 strength: opacity * (0.34 + 0.23 * pulse + 0.38 * highs),
                 aperture: 42.0 + 18.0 * mids + 22.0 * bass,
                 shimmer: highs,
                 front: motion.ripples[index],
             });
         }
-        self.draw_beat_beams(canvas, capsule, radius, motion, opacity);
+        highlights.draw_beat_beams(canvas, capsule, radius, motion, opacity);
     }
 }
 
@@ -740,9 +786,23 @@ fn distance(a: Accent, b: Accent) -> f32 {
     a.into_iter().zip(b).map(|(a, b)| (a - b).powi(2)).sum::<f32>().sqrt()
 }
 
+fn tint_distance(a: Accent, b: Accent) -> f32 {
+    let tint = |color: Accent| {
+        let gray = luma(color);
+        color.map(|channel| (channel - gray) * 220.0 / peak(color).max(1.0))
+    };
+    distance(tint(a), tint(b))
+}
+
+fn lift_luma(color: Accent, floor: f32) -> Accent {
+    let brightness = luma(color);
+    mix(color, [255.0; 3], (floor - brightness).max(0.0) / (255.0 - brightness).max(1.0))
+}
+
 fn background_tone(color: Accent) -> Accent {
-    let exposure = (37.0 + 0.055 * peak(color)) / peak(color).max(1.0);
-    mix(color, [luma(color); 3], 0.16).map(|channel| 5.0 + channel * exposure)
+    let vivid = smooth(0.10, 0.66, chroma(color));
+    let exposure = (37.0 + 0.055 * peak(color) + 7.0 * vivid) / peak(color).max(1.0);
+    mix(color, [luma(color); 3], 0.16 - 0.10 * vivid).map(|channel| 5.0 + channel * exposure)
 }
 
 fn brighten(color: Accent) -> Accent {
@@ -768,10 +828,79 @@ mod tests {
         assert_eq!(mixed.blend(Palette::NEUTRAL, 0.0), mixed);
         assert_eq!(mixed.blend(Palette::NEUTRAL, 1.0), Palette::NEUTRAL);
 
+        let mut mostly_gray = [241, 241, 241, 255].repeat(20);
+        mostly_gray.extend_from_slice(&[25, 80, 207, 255, 31, 87, 215, 255]);
+        mostly_gray.extend_from_slice(&[250, 22, 14, 255]);
+        let album = Palette::from_pixels(&mostly_gray);
+        let [red, green, blue] = album.spectrum_tint();
+        assert!(blue > green + 45.0 && green > red);
+        assert_eq!(album.background, [241.0; 3]);
+
         let single = Palette::from_pixels(&[25, 108, 219, 255]);
         assert_eq!(single.background, [25.0, 108.0, 219.0]);
         assert!(single.accents.iter().all(|color| color[2] > color[1] && color[1] > color[0]));
         assert_ne!(single.accents[0], single.accents[1]);
+    }
+
+    #[test]
+    fn spectrum_stays_legible_and_effects_stand_out_across_cover_palettes() {
+        use super::super::MusicStyle;
+
+        let relative_luminance = |color: Accent| {
+            luma(color.map(|channel| {
+                let srgb = channel / 255.0;
+                if srgb <= 0.04045 { srgb / 12.92 } else { ((srgb + 0.055) / 1.055).powf(2.4) }
+            }))
+        };
+
+        let white = Palette::from_pixels(&[255, 255, 255, 255]);
+        let blue = Palette::from_pixels(&[13, 30, 210, 255]);
+        let saturated = Palette::from_pixels(&[
+            232, 24, 76, 255, 228, 24, 76, 255,
+            250, 224, 18, 255, 25, 115, 240, 255,
+        ]);
+        let palest = Palette::from_pixels(&[250, 236, 148, 255]);
+        let mut motion = GradientMotion::default();
+        motion.step(0.0, Some(0.95), 1.0, [0.0; 9]);
+        motion.step(0.13, None, 1.0, [0.83, 0.67, 0.47, 0.56, 0.38, 0.62, 0.72, 0.41, 0.52]);
+
+        let size = (240, 62);
+        let bounds = Rect::from_wh(size.0 as f32, size.1 as f32);
+        let info = skia_safe::ImageInfo::new(
+            size, skia_safe::ColorType::RGBA8888, skia_safe::AlphaType::Unpremul, None,
+        );
+        let rgb = |pixel: &[u8]| [pixel[0] as f32, pixel[1] as f32, pixel[2] as f32];
+        for palette in [white, blue, saturated, palest, blue.blend(saturated, 0.5), Palette::NEUTRAL] {
+            let foreground = relative_luminance(palette.spectrum_tint().map(|channel| channel * 0.96));
+            for style in MusicStyle::ALL {
+                let mut surface = skia_safe::surfaces::raster_n32_premul(size).unwrap();
+                let mut background = vec![0; (size.0 * size.1 * 4) as usize];
+                let mut effects = background.clone();
+                palette.draw(surface.canvas(), bounds, &motion, 0.9, 1.0, style.intensity());
+                assert!(surface.read_pixels(&info, &mut background, size.0 as usize * 4, (0, 0)));
+                let stride = size.0 as usize * 4;
+                let spectrum_region = |frame: &[u8]| {
+                    frame.chunks_exact(stride).skip(14).take(32)
+                        .flat_map(|row| row.chunks_exact(4).skip(150).take(80))
+                        .map(|pixel| relative_luminance(rgb(pixel)))
+                        .collect::<Vec<_>>()
+                };
+                let ratio = |backdrop| (foreground + 0.05) / (backdrop + 0.05);
+                let lightest = spectrum_region(&background).into_iter().fold(0.0, f32::max);
+                assert!(ratio(lightest) >= 3.0, "{style:?}, {palette:?}, {}", ratio(lightest));
+
+                if style != MusicStyle::Classic {
+                    palette.draw_effect(surface.canvas(), bounds, 20.0, &motion, 0.9, 1.0, style);
+                    assert!(surface.read_pixels(&info, &mut effects, size.0 as usize * 4, (0, 0)));
+                    assert!(background.chunks_exact(4).zip(effects.chunks_exact(4))
+                        .any(|(before, after)| luma(rgb(after)) - luma(rgb(before)) >= 12.0),
+                        "{style:?}, {palette:?}");
+                    let region = spectrum_region(&effects);
+                    let readable = region.iter().filter(|&&backdrop| ratio(backdrop) >= 2.5).count();
+                    assert!(readable * 20 >= region.len() * 19, "{style:?}, {palette:?}, {readable}/{}", region.len());
+                }
+            }
+        }
     }
 
     #[test]

@@ -4,7 +4,7 @@ Window Island invokes UxPlay as a separate program. The MIT license of Window Is
 
 The Window Island installer includes the backend from AirBridge for Windows v0.3.0, plus the GStreamer level plugin listed below. The AirBridge UI and Chromecast components are excluded.
 
-- [UxPlay 1.74 source archive from this release](https://github.com/Mintflavored/window-island/releases/download/v0.4.0/UxPlay-1.74-source.zip)
+- [UxPlay 1.74 source archive from this release](https://github.com/Mintflavored/window-island/releases/download/v0.4.1/UxPlay-1.74-source.zip)
 - [UxPlay source revision](https://github.com/FDH2/UxPlay/tree/4e95a9ec013c52d8555d88dbc55abe346e94d56e)
 - [AirBridge backend build workflow](https://github.com/hull-cai/AirBridge-Windows/blob/v0.3.0/.github/workflows/release.yml)
 - [AirBridge backend packaging script](https://github.com/hull-cai/AirBridge-Windows/blob/v0.3.0/packaging/bundle-uxplay.ps1)

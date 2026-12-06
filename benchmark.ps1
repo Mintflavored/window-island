@@ -165,7 +165,12 @@ function Measure-Phase([string]$Name, [scriptblock]$Action) {
 if ($Suite -ne 'Workloads') {
     $desktopRenderer = if ((Get-ItemPropertyValue -LiteralPath HKCU:\Software\WindowIsland -Name RendererMode -ErrorAction SilentlyContinue) -eq 1) { "Light" } else { "GPU" }
     $proc = $null
+    $running = @(Get-Process -Name window-island -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $exe })
     try {
+        foreach ($instance in $running) {
+            if (-not $instance.HasExited) { Stop-Process -Id $instance.Id }
+            if (-not $instance.WaitForExit(5000)) { throw 'Не удалось закрыть установленный островок перед замером.' }
+        }
         $startClock = [Diagnostics.Stopwatch]::StartNew()
         $proc = Start-Process -FilePath $exe -WorkingDirectory (Split-Path -Parent $exe) -WindowStyle Hidden -PassThru
         $deadline = [DateTime]::UtcNow.AddSeconds(15)
@@ -253,7 +258,13 @@ if ($Suite -ne 'Workloads') {
         $results | Format-Table phase,cpu_system_avg_pct,cpu_one_core_peak_sample_pct,private_ram_avg_mib,working_avg_mib,private_avg_mib,gpu_engine_avg_pct -AutoSize | Out-Host
         Write-Host "Отчёт: $output"
     } finally {
-        if ($proc -and -not $proc.HasExited) { Stop-Process -Id $proc.Id -ErrorAction SilentlyContinue }
+        if ($proc -and -not $proc.HasExited) {
+            Stop-Process -Id $proc.Id -ErrorAction SilentlyContinue
+            $proc.WaitForExit(5000) | Out-Null
+        }
+        if ($running.Count -and -not (Get-Process -Name window-island -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $exe })) {
+            Start-Process -FilePath $exe -WorkingDirectory (Split-Path -Parent $exe) -WindowStyle Hidden
+        }
     }
 }
 

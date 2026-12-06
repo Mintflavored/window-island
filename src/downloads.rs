@@ -261,27 +261,37 @@ fn downloads_folder() -> windows::core::Result<PathBuf> {
 
 pub fn start(tx: Sender<Event>, proxy: winit::event_loop::EventLoopProxy<()>) {
     let phone = std::env::var_os("LOCALAPPDATA")
-        .map(|local| PathBuf::from(local).join("WindowIsland").join("iPhone"))
-        .filter(|path| path.is_dir());
+        .map(|local| PathBuf::from(local).join("WindowIsland").join("iPhone"));
     if let Some(folder) = phone {
         let tx = tx.clone();
         let proxy = proxy.clone();
         thread::spawn(move || {
-            watch(&folder, Folder::PhoneInbox, |event| {
-                tx.send(event).is_ok() && proxy.send_event(()).is_ok()
-            });
+            retry_watch(|| Some(folder.clone()), Folder::PhoneInbox, tx, proxy);
         });
     }
     thread::spawn(move || {
-        if let Ok(folder) = downloads_folder() {
-            watch(&folder, Folder::Downloads, |event| {
-                tx.send(event).is_ok() && proxy.send_event(()).is_ok()
-            });
-        }
+        retry_watch(|| downloads_folder().ok(), Folder::Downloads, tx, proxy);
     });
 }
 
-fn watch(folder: &Path, kind: Folder, mut publish: impl FnMut(Event) -> bool) {
+fn retry_watch(
+    folder: impl Fn() -> Option<PathBuf>,
+    kind: Folder,
+    tx: Sender<Event>,
+    proxy: winit::event_loop::EventLoopProxy<()>,
+) {
+    loop {
+        if let Some(path) = folder() {
+            if !watch(&path, kind, |event| tx.send(event).is_ok() && proxy.send_event(()).is_ok()) {
+                return;
+            }
+        }
+        thread::sleep(Duration::from_secs(5));
+    }
+}
+
+// Return true when the folder needs to be watched again, false when the UI has closed.
+fn watch(folder: &Path, kind: Folder, mut publish: impl FnMut(Event) -> bool) -> bool {
     let folder_wide = wide(folder);
     let watcher = unsafe {
         FindFirstChangeNotificationW(
@@ -290,10 +300,10 @@ fn watch(folder: &Path, kind: Folder, mut publish: impl FnMut(Event) -> bool) {
             FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_LAST_WRITE,
         )
     };
-    let Ok(watcher) = watcher else { return };
-    'watch: {
+    let Ok(watcher) = watcher else { return true };
+    let retry = 'watch: {
         let Some(mut previous) = snapshot(folder) else {
-            break 'watch;
+            break 'watch true;
         };
         let mut pending = HashMap::new();
         let mut receipts = (kind == Folder::PhoneInbox).then(|| PhoneReceipts::open(folder, &previous));
@@ -339,7 +349,7 @@ fn watch(folder: &Path, kind: Folder, mut publish: impl FnMut(Event) -> bool) {
                     .collect();
                 last_transfers = transfers.clone();
                 if !publish(Event::Progress { active: transfers, canceled }) {
-                    break;
+                    break 'watch false;
                 }
             }
             // Stale placeholders can linger after an interrupted download.
@@ -357,20 +367,25 @@ fn watch(folder: &Path, kind: Folder, mut publish: impl FnMut(Event) -> bool) {
                 let Some(candidate) = pending.remove(&path) else { continue };
                 if let Some(saved) = &mut receipts {
                     if !publish(Event::PhoneFile(path.clone())) {
-                        break 'watch;
+                        break 'watch false;
                     }
                     saved.record(path, candidate.stamp);
                     saved.flush();
                 } else if !publish(Event::Completed(path)) {
-                    break 'watch;
+                    break 'watch false;
                 }
             }
             if let Some(saved) = &mut receipts {
                 saved.flush();
             }
         }
-    }
+        last_transfers.is_empty() || publish(Event::Progress {
+            active: Vec::new(),
+            canceled: last_transfers.into_iter().map(|transfer| transfer.path).collect(),
+        })
+    };
     let _ = unsafe { FindCloseChangeNotification(watcher) };
+    retry
 }
 
 pub fn show_in_folder(path: &Path) -> bool {

@@ -298,11 +298,12 @@ impl UpdateUi {
         let hovered = self.hit.is_some_and(|rect| hover.hit(rect));
         let (hover_level, press) = buttons.values(side, hovered);
         let lift_rgb = (11.0 * hover_level) as u8;
+        let plate_alpha = (f32::from(alpha) * (1.0 - fold * (0.72 - 0.55 * hover_level))) as u8;
         rounded(
             canvas,
             card,
             13.0,
-            Color::from_argb(alpha, 23 + lift_rgb, 27 + lift_rgb, 34 + lift_rgb),
+            Color::from_argb(plate_alpha, 23 + lift_rgb, 27 + lift_rgb, 34 + lift_rgb),
         );
         let center_x = mix(footer.left + 21.0, side.center_x(), fold);
         let icon = Rect::from_xywh(center_x - 16.0, card.center_y() - 16.0, 32.0, 32.0);
@@ -312,7 +313,7 @@ impl UpdateUi {
             let glyph = if matches!(self.phase, Phase::Restarting(..)) {
                 Icon::Reset
             } else {
-                Icon::Upgrade
+                Icon::Download
             };
             let token = icon.with_inset((3.0, 3.0));
             rounded(

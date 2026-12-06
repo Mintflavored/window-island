@@ -1,4 +1,88 @@
-use std::future::IntoFuture;
+use std::future::{Future, IntoFuture};
+use std::task::{Context, Wake, Waker};
+
+use sha2::{Digest, Sha256};
+use windows::core::Interface;
+
+const RETRY_DELAY: Duration = Duration::from_secs(5);
+const MEDIA_TIMEOUT: Duration = Duration::from_secs(2);
+const MAX_COVER_BYTES: u64 = 8 * 1024 * 1024;
+
+#[derive(Debug)]
+pub struct Cover {
+    digest: [u8; 32],
+    pub(super) image: skia_safe::Image,
+    pub(super) blurred: Option<skia_safe::Image>,
+    pub(super) palette: super::cover_gradient::Palette,
+}
+
+impl PartialEq for Cover {
+    fn eq(&self, other: &Self) -> bool {
+        self.digest == other.digest
+    }
+}
+
+impl Cover {
+    pub(super) fn decode(bytes: &[u8], previous: Option<&Arc<Self>>) -> Option<Arc<Self>> {
+        let digest = Sha256::digest(bytes).into();
+        if let Some(previous) = previous.filter(|cover| cover.digest == digest) {
+            return Some(previous.clone());
+        }
+        let data = skia_safe::Data::new_copy(bytes);
+        let mut codec = skia_safe::Codec::from_data(data)?;
+        let size = codec.dimensions();
+        if size.width <= 0 || size.height <= 0 || size.width > 4096 || size.height > 4096
+            || i64::from(size.width) * i64::from(size.height) > 8_388_608
+        {
+            return None;
+        }
+        let image = super::image_with_mipmaps(codec.get_image(None, None).ok()?);
+        let blurred = super::blurred_cover(&image);
+        let palette = super::cover_gradient::Palette::from_cover(Some(&image));
+        Some(Arc::new(Self { digest, image, blurred, palette }))
+    }
+}
+
+struct WakeWorker(thread::Thread);
+
+impl Wake for WakeWorker {
+    fn wake(self: Arc<Self>) {
+        self.0.unpark();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.0.unpark();
+    }
+}
+
+fn wait_until<T>(future: impl Future<Output = T>, timeout: Duration) -> Option<T> {
+    let deadline = Instant::now() + timeout;
+    let waker = Waker::from(Arc::new(WakeWorker(thread::current())));
+    let mut context = Context::from_waker(&waker);
+    let mut future = std::pin::pin!(future);
+    loop {
+        if let std::task::Poll::Ready(result) = future.as_mut().poll(&mut context) {
+            return Some(result);
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return None;
+        }
+        thread::park_timeout(left);
+    }
+}
+
+fn complete<T>(
+    operation: impl IntoFuture<Output = windows::core::Result<T>> + Interface + Clone,
+) -> windows::core::Result<T> {
+    if let Some(result) = wait_until(operation.clone().into_future(), MEDIA_TIMEOUT) {
+        return result;
+    }
+    if let Ok(info) = operation.cast::<windows_future::IAsyncInfo>() {
+        let _ = info.Cancel();
+    }
+    Err(windows::core::HRESULT::from_win32(1460).into())
+}
 use std::{
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -6,7 +90,7 @@ use std::{
         Arc, Weak,
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use windows::Foundation::TypedEventHandler;
 use windows::Media::Control::{
@@ -22,7 +106,7 @@ pub struct Track {
     pub artist: String,
     pub album: String,
     pub playing: bool,
-    pub cover: Option<std::sync::Arc<Vec<u8>>>,
+    pub cover: Option<Arc<Cover>>,
     pub position: i64,
     pub start: i64,
     pub end: i64,
@@ -43,8 +127,12 @@ fn wake_on_change<
 >(
     sender: Weak<Sender<Action>>,
     pending: Arc<AtomicBool>,
+    artwork_changed: Option<Arc<AtomicBool>>,
 ) -> TypedEventHandler<T, U> {
     TypedEventHandler::new(move |_, _| {
+        if let Some(changed) = &artwork_changed {
+            changed.store(true, Ordering::Release);
+        }
         if let Some(sender) = sender.upgrade() {
             if !pending.swap(true, Ordering::AcqRel) {
                 let _ = sender.send(Action::Refresh);
@@ -82,20 +170,45 @@ pub fn start(
         let Ok(_com) = wmi::COMLibrary::without_security() else {
             return;
         };
-        let manager = Manager::RequestAsync()
-            .and_then(|request| futures::executor::block_on(request.into_future()));
-        let Ok(manager) = manager else {
-            let _ = tx.send(None);
-            return;
+        let manager = loop {
+            if let Ok(manager) = Manager::RequestAsync().and_then(complete) {
+                break manager;
+            }
+            if tx.send(None).is_err() {
+                return;
+            }
+            if let Some(proxy) = &proxy {
+                let _ = proxy.send_event(());
+            }
+            let retry_at = Instant::now() + RETRY_DELAY;
+            while Instant::now() < retry_at {
+                if matches!(command_rx.recv_timeout(retry_at.saturating_duration_since(Instant::now())),
+                    Err(RecvTimeoutError::Disconnected))
+                {
+                    return;
+                }
+            }
         };
         let pending = Arc::new(AtomicBool::new(false));
+        let artwork_changed = Arc::new(AtomicBool::new(false));
         let manager_token = manager
-            .CurrentSessionChanged(&wake_on_change(sender.clone(), pending.clone()))
+            .CurrentSessionChanged(&wake_on_change(sender.clone(), pending.clone(), None))
             .ok();
         let mut watched: Option<SessionEvents> = None;
         let mut last: Option<Option<Track>> = None;
         let mut first = true;
-        let mut cover_retry = std::time::Instant::now();
+        let mut cover_retry = Instant::now();
+        let mut refresh_artwork = false;
+        let mut metadata_failures = 0u8;
+        let publish = |track: &Option<Track>| {
+            if tx.send(track.clone()).is_err() {
+                return false;
+            }
+            if let Some(proxy) = &proxy {
+                let _ = proxy.send_event(());
+            }
+            true
+        };
         loop {
             let delay = if first {
                 Duration::ZERO
@@ -128,7 +241,7 @@ pub fn start(
                             }
                         };
                         if let Ok(operation) = result {
-                            let _ = futures::executor::block_on(operation.into_future());
+                            let _ = complete(operation);
                         }
                     }
                 }
@@ -136,22 +249,35 @@ pub fn start(
                 Err(RecvTimeoutError::Disconnected) => break,
             }
             let session = manager.GetCurrentSession().ok();
-            if watched.as_ref().map(|events| &events.session) != session.as_ref() {
+            let session_changed = watched.as_ref().map(|events| &events.session) != session.as_ref();
+            if session_changed {
                 watched = session.as_ref().map(|session| SessionEvents {
                     session: session.clone(),
                     playback: session
-                        .PlaybackInfoChanged(&wake_on_change(sender.clone(), pending.clone()))
+                        .PlaybackInfoChanged(&wake_on_change(sender.clone(), pending.clone(), None))
                         .ok(),
                     properties: session
-                        .MediaPropertiesChanged(&wake_on_change(sender.clone(), pending.clone()))
+                        .MediaPropertiesChanged(&wake_on_change(
+                            sender.clone(), pending.clone(), Some(artwork_changed.clone()),
+                        ))
                         .ok(),
                 });
             }
-            let track = session.and_then(|session| {
-                let props = futures::executor::block_on(
-                    session.TryGetMediaPropertiesAsync().ok()?.into_future(),
-                )
-                .ok()?;
+            let props = session.as_ref().map(|session| session.TryGetMediaPropertiesAsync().and_then(complete)).transpose();
+            let props = match props {
+                Ok(props) => {
+                    metadata_failures = 0;
+                    props
+                }
+                Err(_) if !session_changed && metadata_failures < 2 => {
+                    metadata_failures += 1;
+                    continue;
+                }
+                Err(_) => None,
+            };
+            refresh_artwork |= artwork_changed.swap(false, Ordering::AcqRel);
+            let mut fetch_cover = false;
+            let mut track = session.zip(props.as_ref()).and_then(|(session, props)| {
                 let title = props.Title().ok()?.to_string();
                 if title.trim().is_empty() {
                     return None;
@@ -169,16 +295,11 @@ pub fn start(
                 let cached = last
                     .as_ref()
                     .and_then(|track| track.as_ref())
-                    .filter(|old| old.source == source && old.title == title
+                    .filter(|old| !session_changed && old.source == source && old.title == title
                         && old.artist == artist && old.album == album);
-                let cover = if let Some(existing) = cached.and_then(|old| old.cover.clone()) {
-                    Some(existing)
-                } else if cached.is_none() || std::time::Instant::now() >= cover_retry {
-                    cover_retry = std::time::Instant::now() + Duration::from_secs(5);
-                    load_cover(&props)
-                } else {
-                    None
-                };
+                let cover = cached.and_then(|old| old.cover.clone());
+                fetch_cover = cached.is_none()
+                    || ((cover.is_none() || refresh_artwork) && Instant::now() >= cover_retry);
                 let timeline = session.GetTimelineProperties().ok();
                 let start = timeline
                     .as_ref()
@@ -236,12 +357,25 @@ pub fn start(
                 })
             });
             if last.as_ref() != Some(&track) {
-                last = Some(track.clone());
-                if tx.send(track).is_err() {
+                if !publish(&track) {
                     break;
                 }
-                if let Some(proxy) = &proxy {
-                    let _ = proxy.send_event(());
+                last = Some(track.clone());
+            }
+            if fetch_cover {
+                cover_retry = Instant::now() + RETRY_DELAY;
+                let previous = track.as_ref().and_then(|current| current.cover.as_ref());
+                if let Some(cover) = props.as_ref().and_then(|props| load_cover(props, previous)) {
+                    refresh_artwork = false;
+                    if let Some(current) = &mut track {
+                        current.cover = Some(cover);
+                    }
+                    if last.as_ref() != Some(&track) {
+                        if !publish(&track) {
+                            break;
+                        }
+                        last = Some(track);
+                    }
                 }
             }
         }
@@ -255,29 +389,50 @@ pub fn start(
 
 fn load_cover(
     props: &windows::Media::Control::GlobalSystemMediaTransportControlsSessionMediaProperties,
-) -> Option<std::sync::Arc<Vec<u8>>> {
+    previous: Option<&Arc<Cover>>,
+) -> Option<Arc<Cover>> {
     use windows::Storage::Streams::DataReader;
     let thumbnail = props.Thumbnail().ok()?;
-    let stream = futures::executor::block_on(thumbnail.OpenReadAsync().ok()?.into_future()).ok()?;
+    let stream = complete(thumbnail.OpenReadAsync().ok()?).ok()?;
     let size = stream.Size().ok()?;
-    if size == 0 || size > 8 * 1024 * 1024 {
+    if size == 0 || size > MAX_COVER_BYTES {
         return None;
     }
     let input = stream.GetInputStreamAt(0).ok()?;
     let reader = DataReader::CreateDataReader(&input).ok()?;
-    let loaded =
-        futures::executor::block_on(reader.LoadAsync(size as u32).ok()?.into_future()).ok()?;
+    let loaded = complete(reader.LoadAsync(size as u32).ok()?).ok()?;
     if loaded != size as u32 {
         return None;
     }
     let mut bytes = vec![0; loaded as usize];
     reader.ReadBytes(&mut bytes).ok()?;
-    Some(std::sync::Arc::new(bytes))
+    Cover::decode(&bytes, previous)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn media_wait_returns_on_timeout_and_immediate_completion() {
+        assert_eq!(wait_until(std::future::ready(7), Duration::ZERO), Some(7));
+        assert_eq!(wait_until(std::future::pending::<()>(), Duration::from_millis(5)), None);
+    }
+
+    #[test]
+    fn bad_or_oversized_cover_is_rejected_before_rendering() {
+        let png = |size| skia_safe::surfaces::raster_n32_premul(size).unwrap()
+            .image_snapshot().encode(None, skia_safe::EncodedImageFormat::PNG, None).unwrap();
+
+        assert!(Cover::decode(b"not an image", None).is_none());
+        assert!(Cover::decode(png((4097, 1)).as_bytes(), None).is_none());
+        let ordinary = png((64, 64));
+        let cover = Cover::decode(ordinary.as_bytes(), None).expect("cover decodes");
+        assert_eq!(cover.image.width(), 64);
+        assert!(cover.blurred.is_some());
+        let cached = Cover::decode(ordinary.as_bytes(), Some(&cover)).unwrap();
+        assert!(Arc::ptr_eq(&cover, &cached));
+    }
+
     #[test]
     fn worker_reports_media_state() {
         let (receiver, commands) = start(None);

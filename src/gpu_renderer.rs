@@ -33,6 +33,7 @@ const COUNT: usize = 2;
 pub struct D3dGpu {
     swap: IDXGISwapChain3,
     context: DirectContext,
+    lost: bool,
     surfaces: [(Surface, BackendRenderTarget); COUNT],
     _composition: IDCompositionDevice,
     _target: IDCompositionTarget,
@@ -51,7 +52,7 @@ impl D3dGpu {
                 let Ok(adapter) = factory.EnumAdapters1(i) else {
                     break;
                 };
-                let desc = adapter.GetDesc1()?;
+                let Ok(desc) = adapter.GetDesc1() else { continue };
                 if (DXGI_ADAPTER_FLAG(desc.Flags as _) & DXGI_ADAPTER_FLAG_SOFTWARE)
                     != DXGI_ADAPTER_FLAG_NONE
                 {
@@ -59,8 +60,10 @@ impl D3dGpu {
                 }
                 let mut device: Option<ID3D12Device> = None;
                 if D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device).is_ok() {
-                    found = Some((adapter, device.unwrap()));
-                    break;
+                    if let Some(device) = device {
+                        found = Some((adapter, device));
+                        break;
+                    }
                 }
             }
             let (adapter, device) = found.ok_or_else(|| windows::core::Error::empty())?;
@@ -99,8 +102,8 @@ impl D3dGpu {
             visual.SetContent(&swap)?;
             target.SetRoot(&visual)?;
             composition.Commit()?;
-            let surfaces = std::array::from_fn(|i| {
-                let resource = swap.GetBuffer(i as u32).unwrap();
+            let mut wrap_buffer = |i| -> windows::core::Result<_> {
+                let resource = swap.GetBuffer(i)?;
                 let rt = BackendRenderTarget::new_d3d(
                     (width as i32, height as i32),
                     &TextureResourceInfo {
@@ -122,12 +125,14 @@ impl D3dGpu {
                     None,
                     None,
                 )
-                .unwrap();
-                (surface, rt)
-            });
+                .ok_or_else(windows::core::Error::empty)?;
+                Ok((surface, rt))
+            };
+            let surfaces = [wrap_buffer(0)?, wrap_buffer(1)?];
             Ok(Self {
                 swap,
                 context,
+                lost: false,
                 surfaces,
                 _composition: composition,
                 _target: target,
@@ -139,20 +144,24 @@ impl D3dGpu {
         let i = unsafe { self.swap.GetCurrentBackBufferIndex() } as usize;
         self.surfaces[i].0.canvas()
     }
-    pub fn present(&mut self) {
+    pub fn present(&mut self) -> windows::core::Result<()> {
         let i = unsafe { self.swap.GetCurrentBackBufferIndex() } as usize;
-        self.context
-            .flush_and_submit_surface(&mut self.surfaces[i].0, None);
-        unsafe {
-            let _ = self.swap.Present(1, DXGI_PRESENT::default());
+        self.context.flush_and_submit_surface(&mut self.surfaces[i].0, None);
+        let result = unsafe { self.swap.Present(1, DXGI_PRESENT::default()).ok() };
+        if result.is_err() {
+            self.context.abandon();
+            self.lost = true;
         }
+        result
     }
 }
 
 impl Drop for D3dGpu {
     fn drop(&mut self) {
-        self.context.flush_and_submit();
-        self.context.submit(skia_safe::gpu::SyncCpu::Yes);
+        if !self.lost {
+            self.context.flush_and_submit();
+            self.context.submit(skia_safe::gpu::SyncCpu::Yes);
+        }
     }
 }
 
@@ -209,10 +218,7 @@ impl Gpu {
 
     pub(super) fn present(&mut self) -> windows::core::Result<()> {
         match self {
-            Self::D3d(gpu) => {
-                gpu.present();
-                Ok(())
-            }
+            Self::D3d(gpu) => gpu.present(),
             Self::Raster(raster) => raster.present(),
         }
     }

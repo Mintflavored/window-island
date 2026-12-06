@@ -1,6 +1,6 @@
 [package]
 name = "window-island"
-version = "0.4.0"
+version = "0.4.1"
 edition = "2021"
 license = "MIT"
 autobins = false
@@ -8,6 +8,7 @@ default-run = "window-island"
 
 [dependencies]
 windows-core = "0.62.2"
+windows-future = "0.3.2"
 winit = { version = "0.30.12", default-features = false, features = ["rwh_06"] }
 skia-safe = { version = "0.90.0", features = ["d3d"] }
 raw-window-handle = "0.6"

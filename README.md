@@ -56,7 +56,7 @@
 
 ## Сборка и помощь
 
-Проект написан на Rust и использует winit и Skia. Режим GPU работает через Direct3D 12 и DirectComposition.
+Проект написан на Rust и использует winit и Skia. Режим GPU работает через Direct3D 12 и DirectComposition. Если GPU-рендерер недоступен или теряет возможность показывать кадры, островок переключается на лёгкий режим до перезапуска. В одном сеансе Windows запускается один экземпляр островка. Ошибки запуска и рендера записываются в `%LOCALAPPDATA%\WindowIsland\logs\island-exit.log`.
 
 Для локальной сборки с Rust MSVC и Visual Studio Build Tools с C++ запусти `.\build.ps1`. Для сборки установщика с Inno Setup 6 запусти `.\packaging\build-installer.ps1`. Результат появится в `packaging\artifacts`.
 

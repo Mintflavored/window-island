@@ -159,7 +159,7 @@ fn fixture_image(size: (i32, i32), index: usize) -> skia_safe::Data {
         .unwrap()
 }
 
-fn track(index: usize, art: &std::sync::Arc<Vec<u8>>) -> media::Track {
+fn track(index: usize, art: &std::sync::Arc<media::Cover>) -> media::Track {
     media::Track {
         source: "Spotify.exe".into(),
         title: format!("Benchmark Track {}", index + 1),
@@ -244,7 +244,7 @@ struct Workloads {
     renderer: &'static str,
     count: usize,
     media: std::sync::mpsc::Sender<Option<media::Track>>,
-    art: [std::sync::Arc<Vec<u8>>; 2],
+    art: [std::sync::Arc<media::Cover>; 2],
 }
 
 impl Workloads {
@@ -348,12 +348,9 @@ impl Workloads {
         let art = self.art.clone();
         let music = |app: &mut App, mode: bool, with_lyrics: bool| {
             let item = track(0, &art[0]);
-            let image =
-                skia_safe::Image::from_encoded(skia_safe::Data::new_copy(art[0].as_slice()))
-                    .unwrap();
-            app.cover = Some(image_with_mipmaps(image.clone()));
-            app.blurred_cover = blurred_cover(&image);
-            app.cover_palette = Palette::from_cover(app.cover.as_ref());
+            app.cover = Some(art[0].image.clone());
+            app.blurred_cover = art[0].blurred.clone();
+            app.cover_palette = art[0].palette;
             app.previous_palette = app.cover_palette;
             app.music_mode = mode.then_some(crate::MusicStyle::Classic);
             if with_lyrics {
@@ -447,7 +444,7 @@ impl Workloads {
         );
         let sender = self.media.clone();
         self.scene(
-            "track_change_decode_and_blur",
+            "track_change_artwork_swap",
             |app| music(app, true, false),
             |app, i| {
                 if i % 18 == 0 {
@@ -879,7 +876,7 @@ fn measure_workloads() {
             .image_snapshot()
             .encode(None, skia_safe::EncodedImageFormat::PNG, None)
             .unwrap();
-        std::sync::Arc::new(bytes.as_bytes().to_vec())
+        media::Cover::decode(bytes.as_bytes(), None).expect("generated cover decodes")
     });
     loop_
         .run_app(&mut Workloads {
@@ -988,6 +985,11 @@ fn measure_workers() {
     worker("lyrics_lrc_parse_and_sync", 150, &mut |i| {
         let data = lyrics::parse_lrc(&text);
         std::hint::black_box(lyrics::current_line(&data, i as u64 * 700));
+    });
+
+    let cover = fixture_image((1024, 1024), 0);
+    worker("cover_decode_and_prepare", 20, &mut |_| {
+        std::hint::black_box(media::Cover::decode(cover.as_bytes(), None).expect("generated cover decodes"));
     });
 
     let area = [0, 1].map(|index| fixture_image((768, 450), index));

@@ -600,7 +600,6 @@ enum Icon {
     Close,
     Trash,
     Download,
-    Upgrade,
     OpenExternal,
     Eye,
     EyeOff,
@@ -1640,6 +1639,25 @@ fn draw_codex_mark(canvas: &skia_safe::Canvas, center: (f32, f32), scale: f32, p
         }
     });
 }
+
+fn draw_download_arrow(canvas: &skia_safe::Canvas, center: (f32, f32), scale: f32, paint: &Paint) {
+    let point = |x: f32, y: f32| (center.0 + x * scale, center.1 + y * scale);
+    let mut arrow = skia_safe::Path::new();
+    arrow.move_to(point(0.0, -6.6));
+    arrow.line_to(point(0.0, 1.8));
+    arrow.move_to(point(-4.0, -2.1));
+    arrow.line_to(point(0.0, 1.9));
+    arrow.line_to(point(4.0, -2.1));
+    canvas.draw_path(&arrow, paint);
+}
+
+fn compact_discord_icon(canvas: &skia_safe::Canvas, slot: Rect, alpha: u8) {
+    let scale = ((slot.width() - 8.0) / 17.5).clamp(0.0, 0.94);
+    if scale > 0.0 {
+        draw_button_icon(canvas, slot, Icon::Discord, alpha, scale);
+    }
+}
+
 fn draw_button_icon(canvas: &skia_safe::Canvas, rect: Rect, icon: Icon, alpha: u8, scale: f32) {
     let center = (
         (rect.left + rect.right) * 0.5,
@@ -1686,14 +1704,9 @@ fn draw_button_icon(canvas: &skia_safe::Canvas, rect: Rect, icon: Icon, alpha: u
             stroke(&[(-4.5, -4.5), (4.5, 4.5)]);
             stroke(&[(-4.5, 4.5), (4.5, -4.5)]);
         }
-        Icon::Upgrade => {
-            stroke(&[(0.0, 4.0), (0.0, -6.0)]);
-            stroke(&[(-4.0, -2.0), (0.0, -6.0), (4.0, -2.0)]);
-            stroke(&[(-6.0, 3.0), (-6.0, 6.0), (6.0, 6.0), (6.0, 3.0)]);
-        }
+
         Icon::Download => {
-            stroke(&[(0.0, -7.0), (0.0, 2.0)]);
-            stroke(&[(-3.0, -1.0), (0.0, 2.0), (3.0, -1.0)]);
+            draw_download_arrow(canvas, (cx, cy), 1.0, &outline);
             let mut tray = skia_safe::Path::new();
             tray.move_to((cx - 6.0, cy + 2.5));
             tray.line_to((cx - 6.0, cy + 4.5));
@@ -1841,8 +1854,10 @@ fn draw_button_icon(canvas: &skia_safe::Canvas, rect: Rect, icon: Icon, alpha: u
                     paint.set_color(Color::from_argb(alpha, 255, 255, 255));
                     canvas.save();
                     canvas.translate((cx, cy));
-                    canvas.scale((0.275, 0.275));
-                    canvas.translate((-32.0, -24.0));
+                    let bounds = path.bounds();
+                    let scale = 17.5 / bounds.width();
+                    canvas.scale((scale, scale));
+                    canvas.translate((-bounds.center_x(), -bounds.center_y()));
                     canvas.draw_path(path, &paint);
                     canvas.restore();
                 }
@@ -2880,6 +2895,7 @@ const FEEDBACK_IN: Duration = Duration::from_millis(270);
 const FEEDBACK_OUT: Duration = Duration::from_millis(340);
 const DOWNLOAD_MARK: Duration = Duration::from_millis(500);
 const DOWNLOAD_START_HOLD: Duration = Duration::from_millis(1050);
+const DISCORD_SIDE_WIDTH: f32 = 32.0;
 const DOWNLOAD_SIDE_WIDTH: f32 = 44.0;
 const DOWNLOAD_SIDE_INSET: f32 = 28.0;
 const FEEDBACK_ROW: f32 = 76.0;
@@ -3003,18 +3019,43 @@ fn fit_island_left(left: f32, width: f32) -> f32 {
     left.clamp(2.0, W as f32 - width - 2.0)
 }
 
-fn island_geometry(base: f32, file: f32, side: i32, download: f32) -> (f32, f32, f32, f32) {
-    let base = base.min(W as f32 - 4.0 - 32.0 * file - download);
+fn island_geometry(base: f32, file: f32, side: i32, right_side: f32, left_side: f32) -> (f32, f32, f32, f32) {
+    let available = W as f32 - 4.0 - left_side;
+    let base = base.min(available - 32.0 * file - right_side);
     let (left, file_width) = file_island_geometry(base, file, side);
-    let width = (file_width + download).min(W as f32 - 4.0);
-    (base, fit_island_left(left, width), file_width.min(width), width)
+    let width = (file_width + right_side).min(available);
+    let total = (width + left_side).min(W as f32 - 4.0);
+    let left = fit_island_left(left - left_side, total) + left_side;
+    (base, left, file_width.min(width), width)
+}
+
+const DISCORD_ANCHOR_GAP: f32 = 2.0;
+
+fn discord_extra_width(width: f32, content_left: f32, target_left: f32) -> f32 {
+    (content_left + width + DISCORD_ANCHOR_GAP - target_left).clamp(0.0, width)
+}
+
+fn discord_inline_left(slot_left: f32, anchor: f32, width: f32, centering: f32) -> f32 {
+    let beside_anchor = (anchor - width - DISCORD_ANCHOR_GAP).max(slot_left);
+    let centered = ((slot_left + anchor - width) / 2.0).max(slot_left);
+    beside_anchor + (centered - beside_anchor) * centering
+}
+
+fn music_discord_left(slot_left: f32, cover_left: f32, file_left: Option<f32>, width: f32) -> f32 {
+    let right = file_left.map_or(cover_left, |file_left| file_left.min(cover_left));
+    discord_inline_left(slot_left, right, width, 1.0)
+}
+
+fn update_slot_badge(content_left: f32, reserved: f32, center_y: f32) -> Rect {
+    let center_x = content_left - reserved / 2.0;
+    button_rect(center_x - BUTTON_SIZE / 2.0, center_y - BUTTON_SIZE / 2.0)
 }
 
 fn music_download_lift(dock: f32) -> f32 {
     smooth_unit((dock - 0.50) / 0.50)
 }
 
-fn download_badge_bounds(card: Rect, outer_right: f32, dock: f32, music: f32) -> Rect {
+fn download_badge_bounds(card: Rect, outer_right: f32, dock: f32, music: f32, dock_y: f32) -> Rect {
     let from_x = card.left + 32.0;
     let to_x = outer_right - DOWNLOAD_SIDE_INSET;
     let ordinary_horizontal = dock * dock * (2.0 - dock);
@@ -3024,7 +3065,7 @@ fn download_badge_bounds(card: Rect, outer_right: f32, dock: f32, music: f32) ->
     let ordinary_vertical = dock * (2.0 - dock);
     let vertical = ordinary_vertical + (music_download_lift(dock) - ordinary_vertical) * music;
     let x = from_x + (to_x - from_x) * horizontal;
-    let y = card.center_y() + (23.0 + 8.0 * music - card.center_y()) * vertical;
+    let y = card.center_y() + (dock_y - card.center_y()) * vertical;
     let size = 40.0 - 16.0 * dock;
     Rect::from_xywh(x - size / 2.0, y - size / 2.0, size, size)
 }
@@ -3069,13 +3110,18 @@ fn draw_download_badge(
         canvas.draw_circle((cx, cy), badge.width() * 0.48, &paint);
     }
     let size = badge.width() / 24.0;
+    paint.set_stroke(true);
     paint.set_stroke_width(1.6 * size);
     paint.set_stroke_cap(skia_safe::paint::Cap::Round);
+    paint.set_stroke_join(skia_safe::paint::Join::Round);
     let point = |x: f32, y: f32| (cx + x * size, cy + y * size);
     if check > 0.0 {
         paint.set_color(colors.tint((opacity * check) as u8, [235; 3]));
-        canvas.draw_line(point(-4.5, 0.0), point(-1.3, 3.2), &paint);
-        canvas.draw_line(point(-1.3, 3.2), point(5.0, -3.6), &paint);
+        let mut mark = skia_safe::Path::new();
+        mark.move_to(point(-4.5, 0.0));
+        mark.line_to(point(-1.3, 3.2));
+        mark.line_to(point(5.0, -3.6));
+        canvas.draw_path(&mark, &paint);
     }
 
     let glyph_alpha = opacity * (1.0 - check);
@@ -3083,11 +3129,10 @@ fn draw_download_badge(
         return;
     }
     let movement = (phase * std::f32::consts::TAU).sin();
-    let tip = movement * 0.85;
+    let tip = movement * 0.65;
+    let arrow_scale = size * (1.0 + 0.15 * dock);
     paint.set_color(colors.tint(glyph_alpha as u8, [235; 3]));
-    canvas.draw_line(point(0.0, -6.5 + tip), point(0.0, 1.5 + tip), &paint);
-    canvas.draw_line(point(-3.25, -1.75 + tip), point(0.0, 1.5 + tip), &paint);
-    canvas.draw_line(point(0.0, 1.5 + tip), point(3.25, -1.75 + tip), &paint);
+    draw_download_arrow(canvas, point(0.0, tip), arrow_scale, &paint);
     paint.set_color(colors.tint((glyph_alpha * 0.25) as u8, [190; 3]));
     canvas.draw_line(point(-6.0, 6.0), point(6.0, 6.0), &paint);
     let segment = movement * 3.2;
@@ -3248,6 +3293,7 @@ fn draw_compact_feedback(
 struct App {
     window: Option<Window>,
     gpu: Option<gpu_renderer::Gpu>,
+    renderer_retry: Option<Instant>,
     renderer: RendererMode,
     preferred_renderer: RendererMode,
     ocr_language: screen_ocr::LanguageChoice,
@@ -3448,6 +3494,7 @@ impl App {
         Self {
             window: None,
             gpu: None,
+            renderer_retry: None,
             renderer,
             preferred_renderer: renderer,
             ocr_language: screen_ocr::LanguageChoice::load(),
@@ -4389,20 +4436,30 @@ impl App {
             let _ = self.commands.send(toggle);
         }
     }
-    fn create_renderer(&mut self) {
+    fn create_renderer(&mut self) -> bool {
         let size = self.display.size;
-        let renderer = gpu_renderer::Gpu::new(self.hwnd, size.width, size.height, self.renderer)
-            .or_else(|error| {
-                if self.renderer != RendererMode::Gpu {
-                    return Err(error);
-                }
-                let fallback = gpu_renderer::Gpu::new(
-                    self.hwnd, size.width, size.height, RendererMode::Light,
-                )?;
+        let mut renderer = gpu_renderer::Gpu::new(self.hwnd, size.width, size.height, self.renderer);
+        if let Err(error) = &renderer {
+            if self.renderer == RendererMode::Gpu {
+                log_island_exit(&format!("GPU initialization failed, using Light: {}", error.code()), None);
                 self.renderer = RendererMode::Light;
-                Ok(fallback)
-            });
-        self.gpu = Some(renderer.expect("renderer initialization"));
+                renderer = gpu_renderer::Gpu::new(self.hwnd, size.width, size.height, self.renderer);
+            }
+        }
+        match renderer {
+            Ok(renderer) => {
+                self.gpu = Some(renderer);
+                self.renderer_retry = None;
+                true
+            }
+            Err(error) => {
+                if self.renderer_retry.is_none() {
+                    log_island_exit(&format!("renderer initialization failed: {}", error.code()), None);
+                }
+                self.renderer_retry = Some(Instant::now() + Duration::from_secs(1));
+                false
+            }
+        }
     }
 
     fn sync_display(&mut self) {
@@ -4429,7 +4486,7 @@ impl App {
             self.cursor = (-1000.0, -1000.0);
             if resize {
                 drop(self.gpu.take());
-                self.create_renderer();
+                self.renderer_retry = None;
             }
             self.kick();
         }
@@ -4440,6 +4497,11 @@ impl App {
             self.sync_display();
         }
         let now = Instant::now();
+        if self.gpu.is_none() && (self.renderer_retry.is_some_and(|retry| now < retry)
+            || !self.create_renderer())
+        {
+            return;
+        }
         let mut elapsed = now - self.last;
         if self.hover_dirty && !self.moving {
             elapsed = elapsed.min(self.frame);
@@ -4558,7 +4620,7 @@ impl App {
             let new_data = track.as_ref().and_then(|t| t.cover.as_ref());
             let changed_track = match (self.track.as_ref(), track.as_ref()) {
                 (Some(old), Some(new)) => {
-                    old.title != new.title || old.artist != new.artist || old.source != new.source
+                    old.title != new.title || old.artist != new.artist || old.album != new.album || old.source != new.source
                 }
                 (None, None) => false,
                 _ => true,
@@ -4574,15 +4636,10 @@ impl App {
                 self.previous_palette = self.previous_palette.blend(self.cover_palette, eased);
                 self.previous_cover = self.cover.clone();
                 self.previous_blurred_cover = self.blurred_cover.clone();
-                self.cover = new_data.and_then(|bytes| {
-                    skia_safe::Image::from_encoded(skia_safe::Data::new_copy(bytes.as_slice())).map(image_with_mipmaps)
-                });
-                self.blurred_cover = self
-                    .cover
-                    .as_ref()
-                    .and_then(blurred_cover)
+                self.cover = new_data.map(|cover| cover.image.clone());
+                self.blurred_cover = new_data.and_then(|cover| cover.blurred.clone())
                     .or_else(|| self.cover.clone());
-                self.cover_palette = Palette::from_cover(self.cover.as_ref());
+                self.cover_palette = new_data.map_or(Palette::NEUTRAL, |cover| cover.palette);
                 self.cover_transition = if self.reduce { None } else { Some(now) };
                 if self.reduce {
                     self.previous_cover = None;
@@ -5368,20 +5425,41 @@ impl App {
         let inline_clearance = 16.0 * (1.0 - self.lyrics_visibility.value.clamp(0.0, 1.0))
             * (right_file + f32::from(u8::from(title.ends_with('%')))) * focus_inline_media;
         let base_width = base_width + inline_clearance;
-        let (base_width, content_left, file_width, content_width) =
-            island_geometry(base_width, file_reveal, self.file_side, download_side + focus_side);
-        let update_side = update_compact.side_width().min((content_left - 2.0).max(0.0));
+        let update_side = update_compact.side_width();
         let discord_target = if self.discord_call.is_some() && !self.shortcuts.hidden(quick_access::Shortcut::Discord)
             && !self.file_hover && notice_opacity < 0.1 { 1.0 } else { 0.0 };
         self.discord_badge.step(discord_target, dt, 22.0, self.reduce);
         self.moving |= self.discord_badge.value != discord_target;
         let discord_reveal = self.discord_badge.value.clamp(0.0, 1.0) * (1.0 - progress);
-        let discord_side = (27.0 * discord_reveal).min((content_left - update_side - 2.0).max(0.0));
-        let left = content_left - update_side - discord_side;
-        let width = content_width + update_side + discord_side;
+        let discord_width = DISCORD_SIDE_WIDTH * discord_reveal;
+        let left_file = self.file_side < 0 && file_reveal >= 0.001;
+        let inline_discord = !left_file;
+        let compact_lyrics = self.lyrics_visibility.value.clamp(0.0, 1.0) * (1.0 - progress);
+        let discord_side = if inline_discord && music_strength < 1.0 && discord_width > 8.0 {
+            let (_, content_left, _, _) = island_geometry(
+                base_width, file_reveal, self.file_side, download_side + focus_side, update_side,
+            );
+            let clock_left = (W as f32 - tw) / 2.0;
+            let anchor = if media_visibility > 0.001 && (self.cover.is_some() || self.previous_cover.is_some()) {
+                let media = compact_media_layout(compact_lyrics, compact_base_width, tw);
+                let cover_size = 34.0 + media.cover_extra + 5.0 * pulse;
+                (media.cover_center_x - cover_size / 2.0).min(clock_left - COMPACT_MEDIA_GAP - cover_size)
+            } else {
+                clock_left
+            };
+            let ordinary = discord_extra_width(discord_width, content_left, anchor);
+            ordinary + (discord_width - ordinary) * music_strength
+        } else {
+            discord_width
+        };
+        let left_side = update_side + discord_side;
+        let (base_width, content_left, file_width, content_width) = island_geometry(
+            base_width, file_reveal, self.file_side, download_side + focus_side, left_side,
+        );
+        let left = content_left - left_side;
+        let width = content_width + left_side;
         let footer_height = update_compact.footer_height();
         let update_footer = Rect::from_xywh(content_left + 12.0, height + 4.0, content_width - 24.0, update_compact.card_height());
-        let update_badge = Rect::from_xywh(content_left - update_side + 6.0, 7.0 + 8.0 * music_strength + music_center_offset, 32.0, 32.0);
         let height = (height + footer_height).min(HT as f32);
         let mut file_chip = compact_file_chip(content_left, file_width, self.file_side, music_strength);
         file_chip.offset((0.0, music_center_offset));
@@ -5390,7 +5468,6 @@ impl App {
         let main_left = content_left + if self.file_side < 0 { file_width - base_width } else { 0.0 };
         let music_shift = (main_left + base_width / 2.0 - W as f32 / 2.0) * music_strength;
         let rect = Rect::from_xywh(left, 0.0, width, height);
-        let compact_lyrics = self.lyrics_visibility.value.clamp(0.0, 1.0) * (1.0 - progress);
         let radius = (23.0 + 7.0 * progress + 4.0 * music_mix * (1.0 - progress)
             + 2.0 * detail + 6.0 * compact_lyrics)
             .min(width / 2.0).min(height / 2.0);
@@ -5475,6 +5552,13 @@ impl App {
         let mut compact_layout = music_mode_layout(compact_layout, music_strength, music_intensity, music_text_width);
         compact_layout.cover_center_x += music_shift;
         compact_layout.bar_start += music_shift;
+        let update_badge = update_slot_badge(content_left - discord_side, update_side, compact_layout.center_y);
+        if music_strength > 0.001 {
+            let start = compact_layout.bar_start;
+            let right = main_left + base_width - COMPACT_MEDIA_GAP -
+                (FOCUS_HIT_WIDTH + FOCUS_GAP) * focus_inline_media;
+            fit_spectrum(&mut compact_layout, start, right);
+        }
         if right_file > 0.0 {
             let start = compact_layout.bar_start;
             let end = start + 8.0 * compact_layout.bar_gap + compact_layout.bar_width;
@@ -5489,8 +5573,9 @@ impl App {
             feedback_phase,
             self.compact_feedback.as_ref().is_some_and(|feedback| now >= feedback.expires - FEEDBACK_OUT),
         );
-        let mut download_badge = download_badge_bounds(feedback_bounds, left + width - focus_side, dock, music_strength);
-        download_badge.offset((0.0, music_center_offset * dock));
+        let download_badge = download_badge_bounds(
+            feedback_bounds, left + width - focus_side, dock, music_strength, compact_layout.center_y,
+        );
         self.download_banner_hit = self.compact_feedback.as_ref().and_then(|feedback| {
             if self.expanded || self.file_hover {
                 return None;
@@ -5633,6 +5718,7 @@ impl App {
         }
         // Cover, clock and visualizer occupy independent regions.
         let title_x = (W as f32 - tw) / 2.0;
+        let mut discord_cover_left = None;
         if self.expanded && self.search_status.is_some() {
             let mut status_font = self.font.clone();
             status_font.set_size(12.0);
@@ -5683,15 +5769,21 @@ impl App {
             let cover_reveal = (media_visibility / 0.82).clamp(0.0, 1.0);
             let cover_reveal = cover_reveal * cover_reveal * (3.0 - 2.0 * cover_reveal);
             let size = 26.0 + (8.0 + compact_layout.cover_extra) * cover_reveal + (5.0 + 3.0 * detail) * pulse;
-            let cover_rect = Rect::from_xywh(
-                compact_layout.cover_center_x + 6.0 * (1.0 - cover_reveal) - size / 2.0,
-                compact_layout.center_y - size / 2.0,
-                size,
-                size,
+            let cover_center = compact_layout.cover_center_x + 6.0 * (1.0 - cover_reveal);
+            let mut cover_rect = Rect::from_xywh(
+                cover_center - size / 2.0, compact_layout.center_y - size / 2.0, size, size,
             );
+            if left_side > 0.001 && cover_rect.left < main_left + COMPACT_MEDIA_GAP {
+                let left_limit = main_left + COMPACT_MEDIA_GAP;
+                let music_title_x = MUSIC_TEXT_LEFT + music_shift;
+                let right_limit = title_x + (music_title_x - title_x) * music_strength - COMPACT_MEDIA_GAP;
+                let fitted = size.min((right_limit - left_limit).max(0.0));
+                cover_rect = Rect::from_xywh(left_limit, compact_layout.center_y - fitted / 2.0, fitted, fitted);
+            }
+            discord_cover_left = Some(cover_rect.left);
             canvas.save();
             canvas.clip_rrect(
-                RRect::new_rect_xy(cover_rect, size * 0.29, size * 0.29),
+                RRect::new_rect_xy(cover_rect, cover_rect.width() * 0.29, cover_rect.height() * 0.29),
                 skia_safe::ClipOp::Intersect,
                 true,
             );
@@ -5707,7 +5799,7 @@ impl App {
                 paint_cover(canvas, current, cover_rect, cover_reveal * transition);
             } else if self.previous_cover.is_none() {
                 let alpha = (music_strength * 255.0) as u8;
-                rounded(canvas, cover_rect, size * 0.29, Color::from_argb(alpha, 27, 27, 27));
+                rounded(canvas, cover_rect, cover_rect.width() * 0.29, Color::from_argb(alpha, 27, 27, 27));
                 draw_button_icon(canvas, cover_rect, Icon::MusicNote, alpha, 1.25);
             }
             canvas.restore();
@@ -5721,6 +5813,7 @@ impl App {
             let width = pitch * 0.55;
             let mut bar = Paint::default();
             bar.set_anti_alias(true);
+            let spectrum_tint = palette.spectrum_tint();
             // Narrow layouts combine neighboring bands while preserving their peaks.
             for index in 0..count {
                 let position = index as f32 / (count - 1) as f32;
@@ -5740,24 +5833,19 @@ impl App {
                 };
                 let height = (2.5 + compact_layout.bar_amplitude * level) * reveal;
                 let intensity = 0.72 + 0.28 * level;
-                bar.set_color(Color::from_argb(
-                    (235.0 * reveal) as u8,
-                    (wave_color[0] * intensity) as u8,
-                    (wave_color[1] * intensity) as u8,
-                    (wave_color[2] * intensity) as u8,
-                ));
-                canvas.draw_round_rect(
-                    Rect::from_xywh(
-                        x0 + index as f32 * pitch
-                            - SPECTRUM_REVEAL_SHIFT * (1.0 - reveal),
-                        compact_layout.center_y - height / 2.0,
-                        width,
-                        height,
-                    ),
-                    width / 2.0,
-                    width / 2.0,
-                    &bar,
+                let [r, g, b] = std::array::from_fn::<_, 3, _>(|channel| {
+                    let ordinary = wave_color[channel] * intensity;
+                    let highlight = spectrum_tint[channel] * (0.96 + 0.04 * level);
+                    (ordinary + (highlight - ordinary) * music_strength) as u8
+                });
+                let bounds = Rect::from_xywh(
+                    x0 + index as f32 * pitch - SPECTRUM_REVEAL_SHIFT * (1.0 - reveal),
+                    compact_layout.center_y - height / 2.0,
+                    width,
+                    height,
                 );
+                bar.set_color(Color::from_argb(((235.0 + 19.0 * music_strength) * reveal) as u8, r, g, b));
+                canvas.draw_round_rect(bounds, width / 2.0, width / 2.0, &bar);
             }
         }
         if mask_media {
@@ -5933,13 +6021,26 @@ impl App {
             }
         }
         self.discord_button_hit = None;
-        if discord_side > 8.0 {
-            let hit = Rect::from_xywh(left + 1.0, 11.0 + 8.0 * music_strength + music_center_offset, discord_side, 24.0);
+        if discord_width > 8.0 {
+            let slot_left = left + update_side;
+            let ordinary_x = if inline_discord {
+                discord_inline_left(
+                    slot_left,
+                    discord_cover_left.unwrap_or(title_x),
+                    discord_width,
+                    if discord_cover_left.is_some() { compact_lyrics } else { 0.0 },
+                )
+            } else {
+                slot_left
+            };
+            let x = discord_cover_left.filter(|_| music_strength > 0.001).map_or(ordinary_x, |cover_left| {
+                let music_x = music_discord_left(slot_left, cover_left, left_file.then_some(file_chip.left), discord_width);
+                ordinary_x + (music_x - ordinary_x) * music_strength
+            });
+            let hit = Rect::from_xywh(x, compact_layout.center_y - 12.0, discord_width, 24.0);
             canvas.save();
             canvas.clip_rrect(shape, skia_safe::ClipOp::Intersect, true);
-            let mut glyph = hit;
-            glyph.offset((3.0 * discord_reveal, 0.0));
-            draw_button_icon(canvas, glyph, Icon::Discord, (discord_reveal * 235.0) as u8, 0.85);
+            compact_discord_icon(canvas, hit, (discord_reveal * 235.0) as u8);
             canvas.restore();
             if !self.expanded && discord_reveal > 0.8 && discord_target > 0.0 {
                 self.discord_button_hit = Some(hit);
@@ -7782,7 +7883,17 @@ impl App {
         if memory_probe::enabled() {
             presented.as_ref().expect("renderer presentation");
         }
-        let _ = presented;
+        if let Err(error) = presented {
+            log_island_exit(&format!("frame presentation failed: {}", error.code()), None);
+            drop(self.gpu.take());
+            if self.renderer == RendererMode::Gpu {
+                self.renderer = RendererMode::Light;
+                self.kick();
+            } else {
+                self.renderer_retry = Some(now + Duration::from_secs(1));
+            }
+            return;
+        }
         if check_window_order {
             keep_island_above_normal_windows(self.hwnd);
             self.last_visibility_check = Some(now);
@@ -7845,11 +7956,20 @@ impl ApplicationHandler for App {
         } else {
             attrs
         };
-        let window = el.create_window(attrs).unwrap();
-        self.hwnd = match window.window_handle().unwrap().as_raw() {
-            RawWindowHandle::Win32(h) => h.hwnd.get() as H,
-            _ => unreachable!(),
+        let window = match el.create_window(attrs) {
+            Ok(window) => window,
+            Err(error) => {
+                log_island_exit(&format!("window creation failed: {error}"), None);
+                el.exit();
+                return;
+            }
         };
+        let Ok(RawWindowHandle::Win32(handle)) = window.window_handle().map(|handle| handle.as_raw()) else {
+            log_island_exit("window handle unavailable", None);
+            el.exit();
+            return;
+        };
+        self.hwnd = handle.hwnd.get() as H;
         unsafe {
             SetWindowSubclass(self.hwnd, Some(hit_test), 1, 0);
         }
@@ -7859,7 +7979,6 @@ impl ApplicationHandler for App {
             self.clipboard_enabled.clone(),
             self.clipboard_history.clone(),
         );
-        self.create_renderer();
         self.window = Some(window);
         self.sync_display();
         self.last = Instant::now();
@@ -9134,6 +9253,13 @@ impl ApplicationHandler for App {
             return;
         }
         if let Some(w) = &self.window {
+            if let Some(retry) = self.renderer_retry {
+                if now >= retry {
+                    w.request_redraw();
+                }
+                el.set_control_flow(ControlFlow::WaitUntil(retry.max(now + self.frame)));
+                return;
+            }
             let order_deadline = self.last_visibility_check.unwrap_or(now) + interval;
             let playing = !self.expanded
                 && !self.reduce
@@ -9233,6 +9359,29 @@ fn log_island_exit(reason: &str, location: Option<&std::panic::Location<'_>>) {
     }
 }
 
+struct InstanceLock(windows::Win32::Foundation::HANDLE);
+
+impl InstanceLock {
+    fn acquire() -> windows::core::Result<Option<Self>> {
+        use windows::{core::w, Win32::{
+            Foundation::{GetLastError, ERROR_ALREADY_EXISTS},
+            System::Threading::CreateMutexW,
+        }};
+        unsafe {
+            let handle = CreateMutexW(None, false, w!("Local\\WindowIsland.Desktop.Instance"))?;
+            let exists = GetLastError() == ERROR_ALREADY_EXISTS;
+            let lock = Self(handle);
+            Ok((!exists).then_some(lock))
+        }
+    }
+}
+
+impl Drop for InstanceLock {
+    fn drop(&mut self) {
+        let _ = unsafe { windows::Win32::Foundation::CloseHandle(self.0) };
+    }
+}
+
 fn main() {
     if std::env::args().any(|arg| arg == "--claude-hook") {
         claude_hook::client();
@@ -9248,24 +9397,39 @@ fn main() {
         }
         return;
     }
+    if matches!(command.as_deref(), Some("--renderer-restart" | "--preview-update-notes"))
+        && !args.next().and_then(|pid| pid.parse::<u32>().ok())
+            .is_some_and(wait_for_previous_instance)
+    {
+        log_island_exit("restart timed out waiting for the previous process", None);
+        return;
+    }
+    let _instance = match InstanceLock::acquire() {
+        Ok(Some(instance)) => instance,
+        Ok(None) => return,
+        Err(error) => {
+            log_island_exit(&format!("startup lock unavailable: {}", error.code()), None);
+            return;
+        }
+    };
     let notice = match command.as_deref() {
         Some("--updated" | "--update-failed") => args.next().and_then(|id| {
             updates::take_notice(&id, command.as_deref() == Some("--updated"))
         }),
         _ => None,
     };
-    if matches!(command.as_deref(), Some("--renderer-restart" | "--preview-update-notes"))
-        && !args.next().and_then(|pid| pid.parse::<u32>().ok())
-            .is_some_and(wait_for_previous_instance)
-    {
-        return;
-    }
     let previous_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         log_island_exit("Rust panic", info.location());
         previous_hook(info);
     }));
-    let el = EventLoop::<()>::with_user_event().build().unwrap();
+    let el = match EventLoop::<()>::with_user_event().build() {
+        Ok(event_loop) => event_loop,
+        Err(error) => {
+            log_island_exit(&format!("event loop initialization failed: {error}"), None);
+            return;
+        }
+    };
     let mut app = App::new(el.create_proxy());
     if let Some(notice) = notice {
         app.updates.restore(notice);
@@ -9276,7 +9440,9 @@ fn main() {
         app.updates.restore(updates::ResultNotice::Installed(updates::Release::preview()));
         app.expanded = true;
     }
-    el.run_app(&mut app).unwrap();
+    if let Err(error) = el.run_app(&mut app) {
+        log_island_exit(&format!("event loop failed: {error}"), None);
+    }
 }
 
 #[cfg(test)]
@@ -9305,13 +9471,96 @@ mod layout_tests {
             for step in 0..=1000 {
                 let t = step as f32 / 1000.0;
                 for side in [-1, 1] {
-                    let (base, left, with_file, width) = island_geometry(base, t, side, DOWNLOAD_SIDE_WIDTH * t);
-                    assert!(left >= 2.0 && left + width <= W as f32 - 2.0 + 0.001);
+                    let update = updates_ui::SIDE * t;
+                    let discord = DISCORD_SIDE_WIDTH * t;
+                    let reserved = update + discord;
+                    let (base, left, with_file, width) = island_geometry(base, t, side, DOWNLOAD_SIDE_WIDTH * t, reserved);
+                    assert!(left - reserved >= 2.0 - 0.001 && left + width <= W as f32 - 2.0 + 0.001);
                     assert!(width >= with_file && with_file >= base);
+                    if t == 1.0 {
+                        let update_button = update_slot_badge(left - discord, update, 27.0);
+                        assert!(update_button.left - (left - reserved) >= 5.0);
+                        assert!(update_button.right + 5.0 <= left - discord);
+                        assert!(left - update - discord >= 2.0 - 0.001);
+                        assert_eq!(update_button.center_y(), 27.0);
+                    }
                 }
             }
         }
     }
+    #[test]
+    fn discord_reuses_the_space_beside_artwork_and_clock() {
+        let width = DISCORD_SIDE_WIDTH;
+        assert_eq!(discord_extra_width(width, 70.0, 122.0), 0.0);
+        assert_eq!(discord_extra_width(width, 120.0, 135.0), 19.0);
+        assert_eq!(discord_extra_width(width, 120.0, 216.0), 0.0);
+        for (base, cover_left) in [(240.0, 135.0), (340.0, 122.0)] {
+            let update = updates_ui::SIDE;
+            let (_, before, _, _) = island_geometry(base, 0.0, 1, 0.0, update);
+            let extra = discord_extra_width(width, before, cover_left);
+            let (_, content_left, _, _) = island_geometry(base, 0.0, 1, 0.0, update + extra);
+            let slot_left = content_left - extra;
+            let badge = update_slot_badge(slot_left, update, 23.0);
+            let x = discord_inline_left(slot_left, cover_left, width, 0.0);
+            assert!(badge.right < x);
+            assert!(x + width <= cover_left - DISCORD_ANCHOR_GAP + 0.001);
+        }
+    }
+
+    #[test]
+    fn discord_centers_between_capsule_edge_and_cover_with_lyrics() {
+        let cover_left = 122.0;
+        let width = DISCORD_SIDE_WIDTH;
+        let edge = 40.0;
+        for update in [0.0, updates_ui::SIDE] {
+            let slot_left = edge + update;
+            let near_cover = discord_inline_left(slot_left, cover_left, width, 0.0);
+            let centered = discord_inline_left(slot_left, cover_left, width, 1.0);
+            let halfway = discord_inline_left(slot_left, cover_left, width, 0.5);
+
+            assert_eq!(centered + width / 2.0, (slot_left + cover_left) / 2.0);
+            assert_eq!(halfway, (near_cover + centered) / 2.0);
+            assert!(centered >= slot_left);
+            assert!(centered + width <= cover_left);
+        }
+
+        assert_eq!(discord_inline_left(120.0, 130.0, width, 1.0), 120.0);
+    }
+
+    #[test]
+    fn music_discord_centers_without_touching_cover_update_or_file() {
+        let width = DISCORD_SIDE_WIDTH;
+        for style in MusicStyle::ALL {
+            let intensity = style.intensity();
+            let base_width = MUSIC_MODE_WIDTH + MUSIC_STYLE_EXTRA_WIDTH * intensity;
+            let media = music_mode_layout(
+                compact_media_layout(0.0, base_width, 55.0), 1.0, intensity, MUSIC_TEXT_MAX_WIDTH,
+            );
+            for update in [0.0, updates_ui::SIDE] {
+                for (file, side) in [(0.0, 1), (1.0, 1), (1.0, -1)] {
+                    let (base, content_left, file_width, _) = island_geometry(
+                        base_width, file, side, DOWNLOAD_SIDE_WIDTH, update + width,
+                    );
+                    let slot_left = content_left - width;
+                    let main_left = content_left + if side < 0 { file_width - base } else { 0.0 };
+                    let shift = main_left + base / 2.0 - W as f32 / 2.0;
+                    let cover_size = 34.0 + media.cover_extra + 8.0;
+                    let cover_left = (media.cover_center_x + shift - cover_size / 2.0)
+                        .max(main_left + COMPACT_MEDIA_GAP);
+                    let chip = compact_file_chip(content_left, file_width, side, 1.0);
+                    let file_left = (file > 0.0 && side < 0).then_some(chip.left);
+                    let x = music_discord_left(slot_left, cover_left, file_left, width);
+                    let right = file_left.unwrap_or(cover_left).min(cover_left);
+                    assert!((x + width / 2.0 - (slot_left + right) / 2.0).abs() < 0.001);
+                    assert!(x + width <= right + 0.001);
+                    if update > 0.0 {
+                        assert!(update_slot_badge(slot_left, update, media.center_y).right < x);
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn file_shelf_recovers_after_notification_without_shifting_banner() {
         for side in [-1, 1] {
@@ -9856,7 +10105,7 @@ mod layout_tests {
         assert_eq!(feedback.download_dock(), 1.0);
 
         let card = compact_feedback_bounds(380.0, 94.0, 1.0, false);
-        let halfway = download_badge_bounds(card, 450.0, 0.5, 0.0);
+        let halfway = download_badge_bounds(card, 450.0, 0.5, 0.0, 23.0);
         assert!(halfway.center_x() > card.left + 32.0 && halfway.center_y() < card.center_y());
         for base in [240.0, 340.0] {
             for side in [-1, 1] {
@@ -9864,7 +10113,7 @@ mod layout_tests {
                 let left = fit_island_left(left, width + DOWNLOAD_SIDE_WIDTH);
                 let outer_right = left + width + DOWNLOAD_SIDE_WIDTH;
                 assert!(outer_right <= W as f32 - 2.0);
-                let badge = download_badge_bounds(card, outer_right, 1.0, 0.0);
+                let badge = download_badge_bounds(card, outer_right, 1.0, 0.0, 23.0);
                 let file = file_chip_rect(left, width, side);
                 assert!(badge.left >= file.right + 4.0);
                 let hovered_right = badge.center_x() + badge.width() * 1.12 / 2.0;
@@ -9910,8 +10159,17 @@ mod layout_tests {
         assert_ne!(resting, frame(0.25));
         assert!(resting.chunks_exact(4).all(|pixel| pixel[0] == pixel[1] && pixel[1] == pixel[2]));
 
+        let mut surface = skia_safe::surfaces::raster_n32_premul((48, 48)).unwrap();
+        surface.canvas().clear(Color::TRANSPARENT);
+        compact_discord_icon(surface.canvas(), Rect::from_xywh(10.0, 12.0, 13.0, 24.0), 255);
+        let mut pixels = vec![0; 48 * 48 * 4];
+        assert!(surface.read_pixels(&info, &mut pixels, 48 * 4, (0, 0)));
+        let visible = |x: usize, y: usize| pixels[(y * 48 + x) * 4 + 3] > 28;
+        assert!((14..20).any(|x| (12..36).any(|y| visible(x, y))));
+        assert!(!(0..48).filter(|x| !(13..21).contains(x)).any(|x| (0..48).any(|y| visible(x, y))));
+
         if let Some(path) = std::env::var_os("WINDOW_ISLAND_BADGE_PREVIEW") {
-            let mut surface = skia_safe::surfaces::raster_n32_premul((480, 326)).unwrap();
+            let mut surface = skia_safe::surfaces::raster_n32_premul((480, 400)).unwrap();
             let canvas = surface.canvas();
             canvas.clear(Color::from_rgb(34, 35, 40));
             let font = Font::new(
@@ -9924,12 +10182,15 @@ mod layout_tests {
                 let (left, width) = file_island_geometry(base, 1.0, 1);
                 let left = fit_island_left(left, width + DOWNLOAD_SIDE_WIDTH);
                 let outer_right = left + width + DOWNLOAD_SIDE_WIDTH;
-                rounded(canvas, Rect::from_xywh(left, 0.0, width + DOWNLOAD_SIDE_WIDTH, height), 23.0, Color::BLACK);
+                let slot_width = 27.0;
+                let dock_y = if height > 46.0 { 27.0 } else { 23.0 };
+                rounded(canvas, Rect::from_xywh(left - slot_width, 0.0, width + DOWNLOAD_SIDE_WIDTH + slot_width, height), 23.0, Color::BLACK);
+                compact_discord_icon(canvas, Rect::from_xywh(left - slot_width, dock_y - 12.0, slot_width, 24.0), 255);
                 let file = file_chip_rect(left, width, 1);
                 rounded(canvas, file, 10.0, Color::from_rgb(36, 37, 43));
                 draw_button_icon(canvas, file, Icon::File, 255, 1.0);
                 let card = compact_feedback_bounds(base, height, 1.0, false);
-                let badge = download_badge_bounds(card, outer_right, 1.0, 0.0);
+                let badge = download_badge_bounds(card, outer_right, 1.0, 0.0, dock_y);
                 let hover = if height > 46.0 { 1.0 } else { 0.0 };
                 draw_download_badge(canvas, badge, 255, 1.0, hover, phase, 0.0, FeedbackColors::ORDINARY);
                 draw_label(canvas, &font, "17:28", 220.0, 29.0, Color::WHITE);
@@ -9947,9 +10208,28 @@ mod layout_tests {
                 let feedback = CompactFeedback::new(kind, now, Duration::from_secs(4));
                 let bounds = Rect::from_xywh(50.0, row, 380.0, 62.0);
                 draw_compact_feedback(canvas, &feedback, &font, bounds, 255, 0.55, FeedbackColors::ORDINARY);
-                let badge = download_badge_bounds(bounds, bounds.right, 0.0, 0.0);
+                let badge = download_badge_bounds(bounds, bounds.right, 0.0, 0.0, 23.0);
                 draw_download_badge(canvas, badge, 255, 0.0, 0.0, 0.1, check, FeedbackColors::ORDINARY);
             }
+            let left_side = updates_ui::SIDE + DISCORD_SIDE_WIDTH;
+            let (_, content_left, _, width) = island_geometry(320.0, 0.0, 1, 0.0, left_side);
+            let left = content_left - left_side;
+            let capsule = Rect::from_xywh(left, 338.0, width + left_side, 52.0);
+            let shape = RRect::new_rect_xy(capsule, 26.0, 26.0);
+            let mut paint = Paint::default();
+            paint.set_anti_alias(true);
+            paint.set_color(Color::from_rgb(27, 35, 54));
+            canvas.draw_rrect(shape, &paint);
+            let center_y = capsule.center_y();
+            let discord = Rect::from_xywh(left + updates_ui::SIDE, center_y - 12.0, DISCORD_SIDE_WIDTH, 24.0);
+            compact_discord_icon(canvas, discord, 255);
+            let mut updates = updates_ui::UpdateUi::default();
+            updates.draw_compact(
+                canvas, &font, shape, capsule, update_slot_badge(content_left - DISCORD_SIDE_WIDTH, updates_ui::SIDE, center_y),
+                updates_ui::Compact { dock: 1.0, visibility: 1.0, moving: false }, true,
+                &mut HoverRegions::default(), &mut ButtonAnimations::default(),
+            );
+            draw_label(canvas, &font, "17:28", 220.0, center_y + 5.0, Color::WHITE);
             let png = surface.image_snapshot().encode(None, skia_safe::EncodedImageFormat::PNG, None).unwrap();
             std::fs::write(path, png.as_bytes()).unwrap();
         }
@@ -10059,11 +10339,11 @@ mod layout_tests {
             let media = music_mode_layout(compact_media_layout(lyrics, MUSIC_MODE_WIDTH, 55.0), 1.0, 0.0, MUSIC_TEXT_MAX_WIDTH);
             for side in [-1, 1] {
                 let (base, left, with_file, total) =
-                    island_geometry(MUSIC_MODE_WIDTH, 1.0, side, DOWNLOAD_SIDE_WIDTH);
+                    island_geometry(MUSIC_MODE_WIDTH, 1.0, side, DOWNLOAD_SIDE_WIDTH, 0.0);
                 let file = compact_file_chip(left, with_file, side, 1.0);
                 let main_left = left + if side < 0 { with_file - base } else { 0.0 };
                 let shift = main_left + base / 2.0 - W as f32 / 2.0;
-                let badge = download_badge_bounds(card, left + total, 1.0, 1.0);
+                let badge = download_badge_bounds(card, left + total, 1.0, 1.0, media.center_y);
                 assert_eq!(file.center_y(), media.center_y);
                 assert_eq!(badge.center_y(), media.center_y);
                 assert!(badge.left > file.right && badge.right < left + total);
@@ -10077,7 +10357,7 @@ mod layout_tests {
                 }
                 assert_eq!(base, MUSIC_MODE_WIDTH);
                 assert!(card.top >= header + 48.0 * lyrics);
-                let in_transit = download_badge_bounds(card, left + total, 0.5, 1.0);
+                let in_transit = download_badge_bounds(card, left + total, 0.5, 1.0, media.center_y);
                 assert!(in_transit.top > header + 48.0 * lyrics);
             }
         }
@@ -10384,14 +10664,14 @@ mod layout_tests {
         }
         for side in [-1, 1] {
             let (_, left, file_width, width) = island_geometry(
-                MUSIC_MODE_WIDTH, 1.0, side, DOWNLOAD_SIDE_WIDTH + FOCUS_SIDE_WIDTH,
+                MUSIC_MODE_WIDTH, 1.0, side, DOWNLOAD_SIDE_WIDTH + FOCUS_SIDE_WIDTH, 0.0,
             );
             let right = left + width;
             let media = music_mode_layout(compact_media_layout(1.0, MUSIC_MODE_WIDTH, 58.0), 1.0, 0.0, MUSIC_TEXT_MAX_WIDTH);
             let focus = compact_focus_bounds(right, 1.0, 58.0, &media, 1.0);
             let file = compact_file_chip(left, file_width, side, 1.0);
             let card = compact_feedback_bounds(380.0, 110.0, 1.0, false);
-            let download = download_badge_bounds(card, right - FOCUS_SIDE_WIDTH, 1.0, 1.0);
+            let download = download_badge_bounds(card, right - FOCUS_SIDE_WIDTH, 1.0, 1.0, media.center_y);
             assert_eq!(focus.center_y(), 31.0);
             assert!(focus.bottom <= 46.0 + MUSIC_MODE_EXTRA_HEIGHT);
             assert!(file.right < download.left && download.right < focus.left);
