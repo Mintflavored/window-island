@@ -58,6 +58,46 @@ fn sample(stage: &str, app: &App) {
     );
 }
 
+#[derive(Clone, Copy, Default)]
+struct FrameTiming {
+    update: Duration,
+    draw: Duration,
+    submit: Duration,
+    present: Duration,
+}
+
+thread_local! {
+    static FRAME_TIMING: std::cell::Cell<Option<FrameTiming>> = const { std::cell::Cell::new(None) };
+}
+
+fn begin_frame_timing() {
+    FRAME_TIMING.set(Some(FrameTiming::default()));
+}
+
+fn take_frame_timing() -> FrameTiming {
+    FRAME_TIMING.take().unwrap_or_default()
+}
+
+pub(super) fn record_frame_draw(update: Duration, draw: Duration) {
+    FRAME_TIMING.with(|slot| {
+        if let Some(mut timing) = slot.get() {
+            timing.update = update;
+            timing.draw = draw;
+            slot.set(Some(timing));
+        }
+    });
+}
+
+pub(super) fn record_frame_present(submit: Duration, present: Duration) {
+    FRAME_TIMING.with(|slot| {
+        if let Some(mut timing) = slot.get() {
+            timing.submit = submit;
+            timing.present = present;
+            slot.set(Some(timing));
+        }
+    });
+}
+
 struct Probe {
     app: App,
     mode: String,
@@ -77,12 +117,12 @@ impl Probe {
             "../assets/claude-icon.png"
         )))
         .unwrap();
-        app.cover = Some(image_with_mipmaps(image.clone()));
-        app.blurred_cover = blurred_cover(&image);
+        app.playback.cover = Some(image_with_mipmaps(image.clone()));
+        app.playback.blurred_cover = blurred_cover(&image);
         app.file_icon = Some(image_with_mipmaps(image));
         app.dropped_files
             .push(std::path::PathBuf::from("memory-probe.png"));
-        app.track = Some(media::Track {
+        app.playback.track = Some(media::Track {
             source: "memory-probe".into(),
             title: "Memory probe".into(),
             album: String::new(),
@@ -116,7 +156,7 @@ impl Probe {
         self.draw_frames(48);
         sample("expanded", &self.app);
         self.app.expanded = false;
-        self.app.track.as_mut().unwrap().playing = false;
+        self.app.playback.track.as_mut().unwrap().playing = false;
         self.draw_frames(55);
     }
 

@@ -60,13 +60,22 @@ fn measure(
     let mut handles = before.handles;
     let mut gpu_peak = None;
     let mut work_ms = Vec::with_capacity(count);
+    let mut slowest_frame: Option<(usize, f64, FrameTiming)> = None;
     let elapsed = Instant::now();
     for index in 0..count {
         let start = Instant::now();
+        if paced { begin_frame_timing(); }
         if let Some(cache) = iteration(index) {
             gpu_peak = Some(gpu_peak.unwrap_or(0).max(cache));
         }
-        work_ms.push(start.elapsed().as_secs_f64() * 1_000.0);
+        let work = start.elapsed().as_secs_f64() * 1_000.0;
+        work_ms.push(work);
+        if paced {
+            let frame = take_frame_timing();
+            if slowest_frame.as_ref().is_none_or(|(_, previous, _)| work > *previous) {
+                slowest_frame = Some((index, work, frame));
+            }
+        }
         let sample = Usage::read();
         peaks.private_working_set = peaks
             .private_working_set
@@ -94,6 +103,15 @@ fn measure(
     work_ms.sort_by(f64::total_cmp);
     let p95 = (count * 95).div_ceil(100) - 1;
     let value = |x: usize| x as f64 / MIB;
+    let ms = |time: Duration| time.as_secs_f64() * 1_000.0;
+    let slowest_frame = slowest_frame.map(|(index, work, frame)| serde_json::json!({
+        "index": index,
+        "work_ms": work,
+        "update_ms": ms(frame.update),
+        "draw_ms": ms(frame.draw),
+        "submit_ms": ms(frame.submit),
+        "present_ms": ms(frame.present),
+    }));
     println!(
         "{}",
         serde_json::json!({
@@ -108,6 +126,7 @@ fn measure(
             "work_avg_ms": avg,
             "work_p95_ms": work_ms[p95],
             "work_max_ms": work_ms[count - 1],
+            "slowest_frame": slowest_frame,
             "iterations_over_16_7ms": paced.then_some(over_budget),
             "private_ram_peak_mib": value(peaks.private_working_set),
             "private_commit_peak_mib": value(peaks.private_commit),
@@ -243,7 +262,9 @@ struct Workloads {
     app: App,
     renderer: &'static str,
     count: usize,
-    media: std::sync::mpsc::Sender<Option<media::Track>>,
+    scenario: Option<String>,
+    completed_scenes: usize,
+    media: std::sync::mpsc::Sender<media::Observation>,
     art: [std::sync::Arc<media::Cover>; 2],
 }
 
@@ -290,15 +311,17 @@ impl Workloads {
         app.lyric_line_visibility = Motion::default();
         app.lyrics_transition = LyricTransition::default();
         app.music_mode = None;
+        app.visualizer_style = crate::visualizer::Style::Bars;
+        app.visualizer_motion = Default::default();
         app.music_mode_visibility = Motion::default();
         app.media_visibility = Motion::default();
         app.backdrop_visibility = Motion::default();
-        app.spotify_state = spotify::State::Disconnected;
-        app.track = None;
-        app.cover = None;
-        app.previous_cover = None;
-        app.blurred_cover = None;
-        app.previous_blurred_cover = None;
+        app.playback.spotify_state = spotify::State::Disconnected;
+        app.playback.track = None;
+        app.playback.cover = None;
+        app.playback.previous_cover = None;
+        app.playback.blurred_cover = None;
+        app.playback.previous_blurred_cover = None;
         app.dropped_files.clear();
         app.file_icon = None;
         app.file_hover = false;
@@ -323,12 +346,36 @@ impl Workloads {
         setup: impl FnOnce(&mut App),
         mut frame: impl FnMut(&mut App, usize),
     ) {
+        if self.scenario.as_deref().is_some_and(|selected| selected != name) {
+            return;
+        }
+        self.completed_scenes += 1;
         self.reset();
         setup(&mut self.app);
         for _ in 0..24 {
             self.app.last = Instant::now() - FRAME_STEP;
             self.app.assistant_status_read = Some(Instant::now());
             self.app.render();
+        }
+        if name == "expand_collapse" && self.renderer == "gpu" {
+            // Let configured startup motions settle before probing the idle warmup path.
+            for _ in 0..60 {
+                if !self.app.moving {
+                    break;
+                }
+                self.app.last = Instant::now() - FRAME_STEP;
+                self.app.assistant_status_read = Some(Instant::now());
+                self.app.render();
+            }
+        }
+        if name == "expand_collapse" && self.renderer == "gpu"
+            && std::env::var_os("WINDOW_ISLAND_GPU_COLD_PANEL").is_none()
+        {
+            let deadline = self.app.panel_warm_deadline().expect("compact GPU panel is eligible for warmup");
+            let start = Instant::now();
+            assert!(self.app.warm_gpu_panel_if_idle(start.max(deadline)));
+            assert!(self.app.panel_warm_deadline().is_none());
+            println!("gpu panel warmup: {:.2} ms", start.elapsed().as_secs_f64() * 1_000.0);
         }
         let renderer = self.renderer;
         let count = self.count;
@@ -348,10 +395,10 @@ impl Workloads {
         let art = self.art.clone();
         let music = |app: &mut App, mode: bool, with_lyrics: bool| {
             let item = track(0, &art[0]);
-            app.cover = Some(art[0].image.clone());
-            app.blurred_cover = art[0].blurred.clone();
-            app.cover_palette = art[0].palette;
-            app.previous_palette = app.cover_palette;
+            app.playback.cover = Some(art[0].image.clone());
+            app.playback.blurred_cover = art[0].blurred.clone();
+            app.playback.cover_palette = art[0].palette;
+            app.playback.previous_palette = app.playback.cover_palette;
             app.music_mode = mode.then_some(crate::MusicStyle::Classic);
             if with_lyrics {
                 let query = media_lyrics_query(&item).unwrap();
@@ -359,15 +406,16 @@ impl Workloads {
                 app.lyrics_requested = Some(query.clone());
                 app.lyrics_data = Some(lyrics::ResultSet {
                     request: lyrics::Request { query, source: lyrics::Source::Lrclib },
-                    lines: lyrics::parse_lrc("[00:00.00]A line of text in the compact island\n[00:04.00]この歌の歌詞はここに表示されます。 A second long line"),
+                    lines: lyrics::parse_lrc("[00:00.00]A line of text in the compact island\n[00:04.00]この歌の歌詞はここに表示されます。 A second long line").into(),
                     instrumental: false,
+                    retry_after: None,
                 });
             }
-            app.track = Some(item);
+            app.playback.track = Some(item);
         };
         let music_tick = |app: &mut App, i| {
             spectrum(app, i);
-            app.track.as_mut().unwrap().position =
+            app.playback.track.as_mut().unwrap().position =
                 if i % 36 < 18 { 10_000_000 } else { 48_000_000 };
         };
         self.scene("compact_forced_redraw", |_| {}, |_, _| {});
@@ -416,12 +464,34 @@ impl Workloads {
             |app| music(app, false, false),
             music_tick,
         );
+        for (scenario, style) in [
+            ("visualizer_vortex", crate::visualizer::Style::Vortex),
+            ("visualizer_eclipse", crate::visualizer::Style::Eclipse),
+            ("visualizer_dust", crate::visualizer::Style::Dust),
+            ("visualizer_membrane", crate::visualizer::Style::Membrane),
+            ("visualizer_lyrics", crate::visualizer::Style::Lyrics),
+        ] {
+            self.scene(scenario, |app| {
+                music(app, true, style == crate::visualizer::Style::Lyrics);
+                app.visualizer_style = style;
+            }, music_tick);
+        }
         self.scene("compact_lyrics", |app| music(app, false, true), music_tick);
         self.scene(
             "music_mode_gradient_bass",
             |app| music(app, true, false),
             music_tick,
         );
+        for (scenario, style) in [
+            ("music_trajectories_sksl", crate::MusicStyle::Trajectories),
+            ("music_red_noise_sksl", crate::MusicStyle::RedNoise),
+            ("music_crt_sksl", crate::MusicStyle::Crt),
+        ] {
+            self.scene(scenario, |app| {
+                music(app, true, false);
+                app.music_mode = Some(style);
+            }, music_tick);
+        }
         self.scene(
             "music_mode_lyrics",
             |app| music(app, true, true),
@@ -433,14 +503,14 @@ impl Workloads {
                 music(app, false, false);
                 app.expanded = true;
                 app.quick_view = Some(Shortcut::Music);
-                app.spotify_state = spotify::State::Ready {
+                app.playback.spotify_state = spotify::State::Ready {
                     title: "Benchmark Track 1".into(),
                     artists: vec!["Window Island".into()],
                     uri: Some("spotify:track:1VoTe7qVyqyMNLgZpQeugO".into()),
                     saved: Some(false),
                 };
             },
-            |app, i| app.track.as_mut().unwrap().position = i as i64 * 8_000_000,
+            |app, i| app.playback.track.as_mut().unwrap().position = i as i64 * 8_000_000,
         );
         let sender = self.media.clone();
         self.scene(
@@ -449,7 +519,7 @@ impl Workloads {
             |app, i| {
                 if i % 18 == 0 {
                     let index = i / 18 % 2;
-                    sender.send(Some(track(index, &art[index]))).unwrap();
+                    sender.send(media::Observation { track: Some(track(index, &art[index])), sampled_at: Instant::now() }).unwrap();
                 }
                 spectrum(app, i);
             },
@@ -769,7 +839,7 @@ impl Workloads {
             |app| {
                 music(app, true, true);
                 app.dropped_files.push("synthetic-photo.jpg".into());
-                app.file_icon = app.cover.clone();
+                app.file_icon = app.playback.cover.clone();
             },
             |app, i| {
                 music_tick(app, i);
@@ -811,6 +881,7 @@ impl ApplicationHandler for Workloads {
             "requested renderer did not initialize"
         );
         self.run(event_loop);
+        assert!(self.completed_scenes > 0, "unknown workload scenario");
         self.reset();
         event_loop.exit();
     }
@@ -850,7 +921,7 @@ fn measure_workloads() {
     app.preferred_renderer = app.renderer;
     app.meter = Some(audio_meter::Meter::benchmark());
     let (media, media_rx) = std::sync::mpsc::channel();
-    app.media_rx = media_rx;
+    app.playback.set_test_receiver(media_rx);
     let art = [0, 1].map(|index| {
         let mut surface = skia_safe::surfaces::raster_n32_premul((1024, 1024)).unwrap();
         let canvas = surface.canvas();
@@ -883,6 +954,8 @@ fn measure_workloads() {
             app,
             renderer,
             count,
+            scenario: std::env::var("WINDOW_ISLAND_WORKLOAD_SCENARIO").ok(),
+            completed_scenes: 0,
             media,
             art,
         })

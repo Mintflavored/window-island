@@ -1,0 +1,39 @@
+// Dust concentrates along thin folds and fans out on one side of each crease.
+uniform float4 frame;
+uniform float4 audio;
+uniform float2 size;
+uniform float4 coverColor;
+
+float hash(float2 p) {
+    float3 q = fract(p.xyx * 0.1031);
+    q += dot(q, q.yzx + 33.33);
+    return fract((q.x + q.y) * q.z);
+}
+
+half4 main(float2 uv) {
+    float phase = frame.x;
+    float kick = frame.y;
+    float2 p = uv * float2(2.4, 1.0);
+    float x = p.x + 0.20 * sin(5.3 * p.y - phase + 1.7 * p.x);
+    float y = p.y + (0.17 + 0.15 * audio.y) * sin(5.4 * p.x + phase);
+    float fold = sin(6.6 * x + 1.8 * sin(5.4 * y + phase))
+        + (0.86 + 0.19 * audio.x) * cos(5.8 * y - 2.0 * x - phase);
+    float gap = abs(fold - (0.15 - 0.76 * kick));
+    float crest = 1.0 - smoothstep(0.018, 0.10 + 0.12 * kick, gap);
+    float wake = exp2(-gap * (5.0 - 1.6 * kick));
+    float bend = 0.26 + 0.74 * pow(abs(sin(5.1 * y + 2.4 * x + phase)), 5.0);
+    float dust = hash(floor(uv * max(size, float2(200.0, 38.0))));
+    float points = smoothstep(1.0 - wake * (0.40 + 0.38 * audio.z), 1.0, dust);
+    float density = crest * (0.14 + 0.52 * bend) + wake * 0.075
+        + points * (0.28 + 0.29 * audio.z + 0.23 * kick);
+    if (audio.w > 0.5) {
+        float fine = hash(floor(uv * max(size * 1.6, float2(200.0, 38.0))));
+        density += smoothstep(0.84, 0.99, fine) * wake * (0.13 + 0.25 * frame.z);
+    }
+    float shade = 0.88 - 0.47 * (1.0 - smoothstep(0.05, 0.40, abs(uv.x - 0.48)));
+    float spectrumShade = 1.0 - 0.58 * smoothstep(0.52, 0.68, uv.x);
+    float value = density * shade * spectrumShade * (0.62 + 0.52 * kick);
+    float3 dustColor = mix(float3(1.0), coverColor.rgb, coverColor.a * 0.93);
+    float3 color = 0.014 + dustColor * value;
+    return half4(half3(clamp(color, 0.0, 1.0) * frame.w), half(frame.w));
+}

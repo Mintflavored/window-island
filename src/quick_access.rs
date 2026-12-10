@@ -177,12 +177,13 @@ impl Shortcuts {
     }
 
     pub fn hidden(self, shortcut: Shortcut) -> bool {
-        self.1 & shortcut.mask() != 0
-            || match shortcut {
-                Shortcut::Assistants => self.1 & LEGACY_ASSISTANTS == LEGACY_ASSISTANTS,
-                Shortcut::Codex | Shortcut::Claude => self.1 & Shortcut::Assistants.mask() != 0,
-                _ => false,
+        match shortcut {
+            Shortcut::Assistants | Shortcut::Codex | Shortcut::Claude => {
+                self.1 & Shortcut::Assistants.mask() != 0
+                    || self.1 & LEGACY_ASSISTANTS == LEGACY_ASSISTANTS
             }
+            _ => self.1 & shortcut.mask() != 0,
+        }
     }
     pub fn toggle_hidden(&mut self, shortcut: Shortcut) -> bool {
         let updated = if shortcut == Shortcut::Assistants && self.hidden(shortcut) {
@@ -332,7 +333,12 @@ mod tests {
         assert_eq!(Shortcut::Assistants.mask(), 1 << 19);
         let pinned = Shortcuts(Shortcut::Claude.mask(), Shortcut::Codex.mask(), 0);
         assert!(pinned.has(Shortcut::Assistants));
-        assert!(pinned.hidden(Shortcut::Codex));
+        assert!(!pinned.hidden(Shortcut::Codex));
+        assert!(!pinned.hidden(Shortcut::Claude));
+        let both_legacy_hidden = Shortcuts(0, LEGACY_ASSISTANTS, 0);
+        for shortcut in [Shortcut::Assistants, Shortcut::Codex, Shortcut::Claude] {
+            assert!(both_legacy_hidden.hidden(shortcut));
+        }
         assert_eq!(
             pinned.assistants().collect::<Vec<_>>(),
             [Shortcut::Codex, Shortcut::Claude]

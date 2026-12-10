@@ -87,6 +87,19 @@ pub fn draw(canvas: &Canvas, font: &Font, text: &str, (mut x, y): (f32, f32), pa
     });
 }
 
+pub fn prepare(font: &Font, text: &str) -> Option<(skia_safe::TextBlob, f32)> {
+    let mut blob = skia_safe::TextBlobBuilder::new();
+    let mut width = 0.0;
+    visit_runs(font, text, |font, run| {
+        let glyphs = font.str_to_glyphs_vec(run);
+        if !glyphs.is_empty() {
+            blob.alloc_run(font, glyphs.len(), (width, 0.0), None).copy_from_slice(&glyphs);
+            width += font.measure_str(run, None).0;
+        }
+    });
+    blob.make().map(|blob| (blob, width))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -77,6 +77,14 @@ impl VideoWindow {
         self.exists() && unsafe { IsWindowVisible(self.hwnd).as_bool() && !IsIconic(self.hwnd).as_bool() }
     }
 
+    fn session_active(self) -> bool {
+        WATCH.with(|slot| {
+            slot.borrow().as_ref().is_none_or(|watch| {
+                watch.pid != self.pid || watch.seen == Some(self.hwnd)
+            })
+        })
+    }
+
     fn reset_region(self) {
         if self.exists() {
             unsafe { SetWindowRgn(self.hwnd, None, true) };
@@ -87,6 +95,7 @@ impl VideoWindow {
 struct WatchState {
     pid: u32,
     seen: Option<HWND>,
+    candidate: Option<HWND>,
     pending: Option<VideoWindow>,
     backplate: Option<Backplate>,
     proxy: EventLoopProxy<()>,
@@ -115,6 +124,7 @@ impl Observer {
             *slot.borrow_mut() = Some(WatchState {
                 pid,
                 seen: None,
+                candidate: None,
                 pending: None,
                 backplate: None,
                 proxy,
@@ -138,21 +148,25 @@ impl Observer {
             if let Some(hwnd) = watch.seen {
                 let current = VideoWindow { hwnd, pid: watch.pid };
                 if current.exists() {
-                    if self.0.is_invalid() {
-                        if let Some(backplate) = &mut watch.backplate {
-                            backplate.refresh();
-                        }
-                    }
-                    return (!current.visible()).then_some(watch.pid);
+                    return Some((watch.pid, current.visible().then_some(hwnd)));
                 }
             }
             watch.seen = None;
             watch.pending = None;
             watch.backplate = None;
-            Some(watch.pid)
+            let candidate = watch.candidate.filter(|&hwnd| VideoWindow { hwnd, pid: watch.pid }.visible());
+            Some((watch.pid, candidate))
         });
-        if let Some(window) = pid.and_then(find_video_window) {
-            queue_video_window(window.hwnd);
+        let Some((pid, candidate)) = pid else { return };
+        if let Some(hwnd) = candidate.or_else(|| find_video_window(pid).map(|window| window.hwnd)) {
+            queue_video_window(hwnd);
+        }
+        if self.0.is_invalid() {
+            WATCH.with(|slot| {
+                if let Some(plate) = slot.borrow_mut().as_mut().and_then(|watch| watch.backplate.as_mut()) {
+                    plate.refresh();
+                }
+            });
         }
     }
 
@@ -186,15 +200,16 @@ unsafe extern "system" fn window_event(
     }
     if event == EVENT_OBJECT_DESTROY {
         WATCH.with(|slot| {
-            if let Some(watch) = slot
-                .borrow_mut()
-                .as_mut()
-                .filter(|watch| watch.seen == Some(hwnd))
-            {
-                watch.seen = None;
-                watch.pending = None;
-                watch.backplate = None;
-                let _ = watch.proxy.send_event(());
+            if let Some(watch) = slot.borrow_mut().as_mut() {
+                if watch.candidate == Some(hwnd) {
+                    watch.candidate = None;
+                }
+                if watch.seen == Some(hwnd) {
+                    watch.seen = None;
+                    watch.pending = None;
+                    watch.backplate = None;
+                    let _ = watch.proxy.send_event(());
+                }
             }
         });
         return;
@@ -217,6 +232,9 @@ unsafe extern "system" fn window_event(
             true
         });
         if already_seen {
+            if event == EVENT_OBJECT_SHOW {
+                queue_video_window(hwnd);
+            }
             return;
         }
     }
@@ -248,24 +266,40 @@ fn find_video_window(pid: u32) -> Option<VideoWindow> {
 }
 
 fn queue_video_window(hwnd: HWND) {
-    let new_window = WATCH.with(|slot| {
+    let Some((pid, active)) = WATCH.with(|slot| {
+        let slot = slot.borrow();
+        slot.as_ref().map(|watch| (watch.pid, watch.seen == Some(hwnd)))
+    }) else { return };
+    let window = VideoWindow { hwnd, pid };
+    if !window.visible() {
+        return;
+    }
+    // A renderer window can exist during startup, audio playback or reconnect.
+    let connected = crate::airplay::mirror_client_connected(pid).unwrap_or(active);
+    let change = WATCH.with(|slot| {
         let mut slot = slot.borrow_mut();
-        let watch = slot.as_mut()?;
-        let window = VideoWindow {
-            hwnd,
-            pid: watch.pid,
-        };
-        if watch.seen == Some(hwnd) || !window.visible() {
+        let watch = slot.as_mut().filter(|watch| watch.pid == pid)?;
+        let new_candidate = watch.candidate != Some(hwnd);
+        watch.candidate = Some(hwnd);
+        if connected == active && !new_candidate {
             return None;
         }
-        watch.backplate = None;
-        watch.seen = Some(hwnd);
-        watch.pending = Some(window);
-        Some((window, watch.proxy.clone()))
+        if connected {
+            watch.backplate = None;
+            watch.seen = Some(hwnd);
+            watch.pending = Some(window);
+        } else if active {
+            watch.seen = None;
+            watch.pending = None;
+            watch.backplate = None;
+        }
+        Some(watch.proxy.clone())
     });
-    if let Some((window, proxy)) = new_window {
-        set_clip(window.hwnd, unsafe { CreateRectRgn(0, 0, 0, 0) }, true);
-        make_borderless(window.hwnd);
+    if let Some(proxy) = change {
+        set_clip(hwnd, unsafe { CreateRectRgn(0, 0, 0, 0) }, true);
+        if connected {
+            make_borderless(hwnd);
+        }
         let _ = proxy.send_event(());
     }
 }
@@ -1181,7 +1215,7 @@ impl Reveal {
         capsule: Rect,
         reduced: bool,
     ) -> Option<(bool, Option<Neck>)> {
-        if !self.window.exists() || unsafe { IsIconic(self.window.hwnd).as_bool() } {
+        if !self.window.visible() || !self.window.session_active() {
             return None;
         }
         if self
@@ -1362,7 +1396,9 @@ impl Reveal {
     fn restore(&mut self) {
         if !self.restored {
             self.matte = None;
-            self.window.reset_region();
+            if self.window.session_active() {
+                self.window.reset_region();
+            }
             if self.demote_on_restore && self.window.exists() {
                 let _ = restack(self.window.hwnd, HWND_NOTOPMOST);
             }

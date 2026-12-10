@@ -1,5 +1,5 @@
 use std::{
-    sync::mpsc::{self, Receiver, Sender},
+    sync::{Arc, mpsc::{self, Receiver, Sender}},
     thread,
     time::Duration,
 };
@@ -16,18 +16,21 @@ pub struct Line {
     pub millis: u64,
     pub text: String,
 }
+#[derive(Clone, PartialEq, Eq)]
 pub struct Request {
     pub query: Query,
     pub source: Source,
 }
+#[derive(Clone, PartialEq, Eq)]
 pub enum Source {
     Lrclib,
     Amll(String),
 }
 pub struct ResultSet {
     pub request: Request,
-    pub lines: Vec<Line>,
+    pub lines: Arc<[Line]>,
     pub instrumental: bool,
+    pub retry_after: Option<Duration>,
 }
 impl ResultSet {
     pub fn needs_fallback(&self) -> bool {
@@ -69,11 +72,25 @@ pub fn parse_lrc(source: &str) -> Vec<Line> {
     lines.sort_by_key(|line| line.millis);
     lines
 }
+#[cfg(test)]
 pub fn current_line(lines: &[Line], position_ms: u64) -> Option<&str> {
-    let index = lines
-        .partition_point(|line| line.millis <= position_ms)
-        .checked_sub(1)?;
-    lyric_text(&lines[index].text)
+    current_cue(lines, position_ms, 0).map(|(text, _)| text)
+}
+
+pub fn next_timestamp(lines: &[Line], position_ms: u64) -> Option<u64> {
+    lines.get(lines.partition_point(|line| line.millis <= position_ms)).map(|line| line.millis)
+}
+
+pub fn current_cue(lines: &[Line], position_ms: u64, duration_ms: u64) -> Option<(&str, f32)> {
+    let index = lines.partition_point(|line| line.millis <= position_ms).checked_sub(1)?;
+    let line = &lines[index];
+    let text = lyric_text(&line.text)?;
+    let end = lines.get(index + 1).map(|line| line.millis).unwrap_or_else(|| {
+        if duration_ms > line.millis { duration_ms } else { line.millis.saturating_add(5_000) }
+    });
+    let span = end.saturating_sub(line.millis).max(1);
+    let elapsed = position_ms.saturating_sub(line.millis).min(span);
+    Some((text, elapsed as f32 / span as f32))
 }
 fn lyric_text(text: &str) -> Option<&str> {
     let line = text.trim();
@@ -105,48 +122,56 @@ pub fn spotify_track_id(uri: &str) -> Option<&str> {
     (id.len() == 22 && id.bytes().all(|byte| byte.is_ascii_alphanumeric())).then_some(id)
 }
 
-fn lrclib(query: &Query) -> (Vec<Line>, bool) {
-    let mut url = url::Url::parse("https://lrclib.net/api/get").unwrap();
-    url.query_pairs_mut()
-        .append_pair("track_name", &query.title)
-        .append_pair("artist_name", &query.artist)
-        .append_pair("duration", &query.duration.to_string());
-    match get(url.as_str(), Duration::from_secs(8)) {
-        Ok(response) => {
-            let Ok(json) = response.into_json::<serde_json::Value>() else {
-                return (Vec::new(), false);
-            };
-            let instrumental = json["instrumental"].as_bool().unwrap_or(false);
-            let lines = json["syncedLyrics"].as_str().map(synced_lines).unwrap_or_default();
-            if instrumental || !lines.is_empty() {
-                return (lines, instrumental);
-            }
-        }
-        Err(ureq::Error::Status(404, _)) => {}
-        Err(_) => return (Vec::new(), false),
-    }
+type Response = (Vec<Line>, bool);
+type Lookup = Result<Response, Duration>;
 
-    // A title-only search can hit the result limit before returning our artist.
-    let artist = transliterate(&query.artist);
-    if artist != query.artist.to_lowercase() {
-        match lrclib_search(query, Some(&artist)) {
-            Ok(lines) if !lines.is_empty() => return (lines, false),
-            Ok(_) | Err(ureq::Error::Status(404, _)) => {}
-            Err(_) => return (Vec::new(), false),
-        }
+fn retry_delay(error: &ureq::Error) -> Duration {
+    if let ureq::Error::Status(429, response) = error {
+        return Duration::from_secs(response.header("Retry-After")
+            .and_then(|value| value.parse::<u64>().ok()).unwrap_or(30).max(5));
     }
-    (lrclib_search(query, None).unwrap_or_default(), false)
+    Duration::from_secs(8)
 }
 
-fn lrclib_search(query: &Query, artist: Option<&str>) -> Result<Vec<Line>, ureq::Error> {
+fn lrclib(client: &ureq::Agent, query: &Query) -> Lookup {
+    let mut url = url::Url::parse("https://lrclib.net/api/get").unwrap();
+    {
+        let mut pairs = url.query_pairs_mut();
+        pairs.append_pair("track_name", &query.title).append_pair("artist_name", &query.artist);
+        if !query.album.is_empty() { pairs.append_pair("album_name", &query.album); }
+        if (1..=3600).contains(&query.duration) { pairs.append_pair("duration", &query.duration.to_string()); }
+    }
+    match get(client, url.as_str(), Duration::from_secs(5)) {
+        Ok(response) => {
+            let json = response.into_json::<serde_json::Value>().map_err(|_| Duration::from_secs(8))?;
+            let instrumental = json["instrumental"].as_bool().unwrap_or(false);
+            let lines = json["syncedLyrics"].as_str().map(synced_lines).unwrap_or_default();
+            if instrumental || !lines.is_empty() { return Ok((lines, instrumental)); }
+        }
+        Err(ureq::Error::Status(404, _)) => {}
+        Err(error) => return Err(retry_delay(&error)),
+    }
+
+    let romanized = transliterate(&query.artist);
+    let artist = (romanized != query.artist.to_lowercase()).then_some(romanized.as_str());
+    for name in [artist, None].into_iter().skip(usize::from(artist.is_none())) {
+        match lrclib_search(client, query, name) {
+            Ok(lines) if !lines.is_empty() => return Ok((lines, false)),
+            Ok(_) | Err(ureq::Error::Status(404, _)) => {}
+            Err(error) => return Err(retry_delay(&error)),
+        }
+    }
+    Ok((Vec::new(), false))
+}
+
+fn lrclib_search(client: &ureq::Agent, query: &Query, artist: Option<&str>) -> Result<Vec<Line>, ureq::Error> {
     let mut search = url::Url::parse("https://lrclib.net/api/search").unwrap();
     search.query_pairs_mut().append_pair("track_name", &query.title);
     if let Some(artist) = artist {
         search.query_pairs_mut().append_pair("artist_name", artist);
     }
-    let hits = get(search.as_str(), Duration::from_secs(5))?
-        .into_json::<Vec<serde_json::Value>>()
-        .unwrap_or_default();
+    let hits = get(client, search.as_str(), Duration::from_secs(5))?
+        .into_json::<Vec<serde_json::Value>>()?;
     Ok(matching_search_lines(query, &hits))
 }
 
@@ -173,7 +198,9 @@ fn match_key(value: &str) -> String {
 }
 
 fn artist_keys(value: &str) -> Vec<String> {
-    let mut names: Vec<_> = value.split([',', '，']).map(match_key).filter(|name| !name.is_empty()).collect();
+    let normal = value.to_lowercase().replace(" feat. ", ",").replace(" featuring ", ",")
+        .replace(" ft. ", ",").replace(" & ", ",");
+    let mut names: Vec<_> = normal.split([',', '，']).map(match_key).filter(|name| !name.is_empty()).collect();
     names.sort_unstable();
     names.dedup();
     names
@@ -187,7 +214,8 @@ fn matching_search_lines(query: &Query, hits: &[serde_json::Value]) -> Vec<Line>
         return Vec::new();
     }
     hits.iter().filter_map(|hit| {
-        let difference = (hit["duration"].as_f64()? - query.duration as f64).abs();
+        let difference = if query.duration == 0 { 0.0 }
+            else { (hit["duration"].as_f64()? - query.duration as f64).abs() };
         if difference > 2.0 || match_key(hit["trackName"].as_str()?) != title
             || artist_keys(hit["artistName"].as_str()?) != artists
             || hit["instrumental"].as_bool() == Some(true)
@@ -206,42 +234,62 @@ fn matching_search_lines(query: &Query, hits: &[serde_json::Value]) -> Vec<Line>
     .unwrap_or_default()
 }
 
-fn amll(id: &str) -> Vec<Line> {
+fn amll(client: &ureq::Agent, id: &str) -> Lookup {
     let url = format!("https://raw.githubusercontent.com/amll-dev/amll-ttml-db/refs/heads/main/spotify-lyrics/{id}.lrc");
-    get(&url, Duration::from_secs(5))
-        .ok()
-        .and_then(|response| response.into_string().ok())
-        .map(|source| synced_lines(&source))
-        .unwrap_or_default()
+    match get(client, &url, Duration::from_secs(5)) {
+        Ok(response) => response.into_string().map(|source| (synced_lines(&source), false))
+            .map_err(|_| Duration::from_secs(8)),
+        Err(ureq::Error::Status(404, _)) => Ok((Vec::new(), false)),
+        Err(error) => Err(retry_delay(&error)),
+    }
 }
 
-fn get(url: &str, timeout: Duration) -> Result<ureq::Response, ureq::Error> {
-    ureq::get(url)
-        .set("User-Agent", "WindowIsland/0.1 (Windows music widget)")
-        .timeout(timeout)
-        .call()
+fn get(client: &ureq::Agent, url: &str, timeout: Duration) -> Result<ureq::Response, ureq::Error> {
+    client.get(url).set("User-Agent", "WindowIsland/0.4 (Windows music widget)").timeout(timeout).call()
 }
 
 pub fn start(proxy: EventLoopProxy<()>) -> (Sender<Request>, Receiver<ResultSet>) {
     let (send, requests) = mpsc::channel::<Request>();
     let (results, receive) = mpsc::channel();
     thread::spawn(move || {
+        use std::{collections::VecDeque, time::Instant};
+        let client = ureq::AgentBuilder::new().build();
+        let mut cache: VecDeque<(Request, Arc<[Line]>, bool)> = VecDeque::new();
+        let mut blocked_until: [Option<Instant>; 2] = [None; 2];
         while let Ok(mut request) = requests.recv() {
-            while let Ok(newer) = requests.try_recv() {
-                request = newer;
-            }
-            let (lines, instrumental) = match &request.source {
-                Source::Lrclib => lrclib(&request.query),
-                Source::Amll(id) => (amll(id), false),
+            while let Ok(newer) = requests.try_recv() { request = newer; }
+            let now = Instant::now();
+            let index = usize::from(matches!(request.source, Source::Amll(_)));
+            let lookup = if let Some((_, lines, instrumental)) = cache.iter().find(|(cached, _, _)| cached == &request) {
+                Ok((lines.clone(), *instrumental))
+            } else if let Some(remaining) = blocked_until[index].and_then(|until| until.checked_duration_since(now)) {
+                Err(remaining)
+            } else {
+                let found = match &request.source {
+                    Source::Lrclib => lrclib(&client, &request.query),
+                    Source::Amll(id) => amll(&client, id),
+                }.map(|(lines, instrumental)| (Arc::<[Line]>::from(lines), instrumental));
+                match &found {
+                    Ok((lines, instrumental)) if !lines.is_empty() || *instrumental => {
+                        if cache.len() >= 16 { cache.pop_front(); }
+                        cache.push_back((request.clone(), lines.clone(), *instrumental));
+                    }
+                    Err(delay) => { blocked_until[index] = Instant::now().checked_add(*delay); }
+                    _ => {}
+                }
+                found
             };
-            if results.send(ResultSet { request, lines, instrumental }).is_err() {
-                break;
-            }
+            let (lines, instrumental, retry_after) = match lookup {
+                Ok((lines, instrumental)) => (lines, instrumental, None),
+                Err(delay) => (Arc::from([]), false, Some(delay)),
+            };
+            if results.send(ResultSet { request, lines, instrumental, retry_after }).is_err() { break; }
             let _ = proxy.send_event(());
         }
     });
     (send, receive)
 }
+
 pub fn enabled() -> bool {
     use winreg::{enums::HKEY_CURRENT_USER, RegKey};
     RegKey::predef(HKEY_CURRENT_USER)
@@ -265,9 +313,20 @@ mod tests {
     fn instrumental_notes_hide_until_next_lyric() {
         let lines = parse_lrc("[00:01.00]first\n[00:02.00]♪ ♫ 🎶️\n[00:03.00]next ♪");
         assert_eq!(current_line(&lines, 1500), Some("first"));
+        assert_eq!(current_cue(&lines, 1500, 4000), Some(("first", 0.5)));
+        assert_eq!(current_cue(&lines, 3500, 4000), Some(("next ♪", 0.5)));
         assert_eq!(current_line(&lines, 2500), None);
         assert_eq!(current_line(&lines, 3500), Some("next ♪"));
     }
+    #[test]
+    fn next_timestamp_includes_instrumental_cues_and_follows_a_seek() {
+        let lines = parse_lrc("[00:01.00]one\n[00:02.00]♪\n[00:04.00]next");
+        assert_eq!(next_timestamp(&lines, 1700), Some(2000));
+        assert_eq!(next_timestamp(&lines, 2000), Some(4000));
+        assert_eq!(next_timestamp(&lines, 6500), None);
+        assert_eq!(next_timestamp(&lines, 600), Some(1000));
+    }
+
     #[test]
     fn missing_synced_text_allows_amll_but_instrumental_or_usable_lyrics_do_not() {
         let mut result = ResultSet {
@@ -275,14 +334,15 @@ mod tests {
                 query: Query { title: "Song".into(), artist: "Artist".into(), album: String::new(), duration: 180 },
                 source: Source::Lrclib,
             },
-            lines: synced_lines("[00:00.00]♪\n[00:02.00]"),
+            lines: synced_lines("[00:00.00]♪\n[00:02.00]").into(),
             instrumental: false,
+            retry_after: None,
         };
         assert!(result.needs_fallback());
         result.instrumental = true;
         assert!(!result.needs_fallback());
         result.instrumental = false;
-        result.lines = synced_lines("\u{feff}[00:00.00]one\n[00:02.00]");
+        result.lines = synced_lines("\u{feff}[00:00.00]one\n[00:02.00]").into();
         assert!(!result.needs_fallback());
         assert_eq!(current_line(&result.lines, 2000), None);
     }
@@ -305,6 +365,9 @@ mod tests {
         assert!(matching_search_lines(&query, &hits[..2]).is_empty());
         assert_eq!(current_line(&matching_search_lines(&query, hits), 1000), Some("matching release"));
         assert_eq!(artist_keys("Maksim Svoboda, Kristina Kosheleva"), artist_keys("Кристина Кошелева， Максим Свобода"));
+        let unknown_length = Query { duration: 0, ..query };
+        assert_eq!(current_line(&matching_search_lines(&unknown_length, &hits[2..]), 1000), Some("matching release"));
+        assert_eq!(artist_keys("Artist feat. Guest"), artist_keys("Guest, Artist"));
     }
 
     #[test]

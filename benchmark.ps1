@@ -181,7 +181,9 @@ if ($Suite -ne 'Workloads') {
         Start-Sleep -Seconds 3
         $scale = Layout-Scale $hwnd
         $initialHeight = Region-Height $hwnd
-        if ($null -eq $initialHeight -or $initialHeight -gt (110 * $scale + 5)) { throw "Островок не находится в свёрнутом состоянии (высота: $initialHeight)." }
+        # The compact header can include both lyrics and an expanded music visualization.
+        $maxCompactHeight = 46 + 48 + 28
+        if ($null -eq $initialHeight -or $initialHeight -gt ($maxCompactHeight * $scale + 5)) { throw "Островок не находится в свёрнутом состоянии (высота: $initialHeight)." }
         $results = @()
         $skipped = @()
         Write-Host 'Замер: свёрнутое окно'

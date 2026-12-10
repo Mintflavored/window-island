@@ -34,6 +34,7 @@ pub struct D3dGpu {
     swap: IDXGISwapChain3,
     context: DirectContext,
     lost: bool,
+    panel_warm_at: Option<std::time::Instant>,
     surfaces: [(Surface, BackendRenderTarget); COUNT],
     _composition: IDCompositionDevice,
     _target: IDCompositionTarget,
@@ -133,6 +134,7 @@ impl D3dGpu {
                 swap,
                 context,
                 lost: false,
+                panel_warm_at: Some(std::time::Instant::now() + std::time::Duration::from_millis(250)),
                 surfaces,
                 _composition: composition,
                 _target: target,
@@ -144,10 +146,27 @@ impl D3dGpu {
         let i = unsafe { self.swap.GetCurrentBackBufferIndex() } as usize;
         self.surfaces[i].0.canvas()
     }
+    fn warm_panel(&mut self, draw: impl FnOnce(&skia_safe::Canvas)) {
+        if self.panel_warm_at.take().is_none() {
+            return;
+        }
+        let index = unsafe { self.swap.GetCurrentBackBufferIndex() } as usize;
+        // Prepare the same render programs on an unpresented swap-chain buffer.
+        let surface = &mut self.surfaces[index].0;
+        draw(surface.canvas());
+        self.context.flush_and_submit_surface(surface, None);
+    }
+
     pub fn present(&mut self) -> windows::core::Result<()> {
         let i = unsafe { self.swap.GetCurrentBackBufferIndex() } as usize;
+        #[cfg(test)]
+        let submit_started = std::time::Instant::now();
         self.context.flush_and_submit_surface(&mut self.surfaces[i].0, None);
+        #[cfg(test)]
+        let present_started = std::time::Instant::now();
         let result = unsafe { self.swap.Present(1, DXGI_PRESENT::default()).ok() };
+        #[cfg(test)]
+        crate::memory_probe::record_frame_present(present_started.duration_since(submit_started), present_started.elapsed());
         if result.is_err() {
             self.context.abandon();
             self.lost = true;
@@ -216,10 +235,36 @@ impl Gpu {
         }
     }
 
+    pub(super) fn panel_warm_at(&self) -> Option<std::time::Instant> {
+        match self {
+            Self::D3d(gpu) => gpu.panel_warm_at,
+            Self::Raster(_) => None,
+        }
+    }
+
+    pub(super) fn warm_panel(&mut self, draw: impl FnOnce(&skia_safe::Canvas)) {
+        if let Self::D3d(gpu) = self {
+            gpu.warm_panel(draw);
+        }
+    }
+
+    pub(super) fn panel_drawn(&mut self) {
+        if let Self::D3d(gpu) = self {
+            gpu.panel_warm_at = None;
+        }
+    }
+
     pub(super) fn present(&mut self) -> windows::core::Result<()> {
         match self {
             Self::D3d(gpu) => gpu.present(),
-            Self::Raster(raster) => raster.present(),
+            Self::Raster(raster) => {
+                #[cfg(test)]
+                let started = std::time::Instant::now();
+                let result = raster.present();
+                #[cfg(test)]
+                crate::memory_probe::record_frame_present(std::time::Duration::ZERO, started.elapsed());
+                result
+            }
         }
     }
 }

@@ -1,0 +1,79 @@
+// Each sound range has a distinct movement. The lyric cue only controls scrolling.
+uniform shader glyphs;
+uniform float4 energy;   // bass, mids, highs, opacity
+uniform float4 color;
+uniform float4 geometry; // viewport width, height, ink width, cue progress (-1 when still)
+uniform float4 rhythm;   // kick progress, strength, upper-bass share, midrange balance
+uniform float4 handoff;  // transition progress and layer direction
+
+half4 main(float2 p) {
+    float2 size = geometry.xy;
+    float progress = max(0.0, geometry.w);
+    float overhang = geometry.z - size.x;
+    float inset = -overhang * 0.5;
+    float offset = overhang > 0.0 ? 2.0 - progress * (overhang + 4.0) : max(inset, 1.0);
+    if (geometry.w < 0.0) { offset = max(inset, 1.0); }
+
+    float activeWidth = clamp(geometry.z, 0.38 * size.x, size.x);
+    float u = clamp(0.5 + (p.x - 0.5 * size.x) / activeWidth, 0.0, 1.0);
+    float centered = 2.0 * u - 1.0;
+    float distance = abs(centered);
+    float axis = size.y * 0.50;
+    float row = (p.y - axis) / axis;
+    float beat = rhythm.x;
+    float hit = rhythm.y * (1.0 - smoothstep(0.51, 1.0, beat));
+    float sweep = distance - 1.14 * beat;
+    float front = 1.0 - smoothstep(0.05, 0.41, abs(sweep));
+    float rebound = 1.0 - smoothstep(0.07, 0.40, abs(sweep + 0.27));
+    float inward = 1.0 - smoothstep(0.025, 0.32, abs(1.0 - distance - 1.42 * beat));
+    float squash = hit * (1.93 * front - 0.76 * rebound) * (1.0 - rhythm.z);
+    float pinch = hit * inward * rhythm.z;
+
+    float bass = smoothstep(0.17, 0.81, energy.x);
+    float mids = smoothstep(0.14, 0.78, energy.y);
+    float highs = smoothstep(0.17, 0.84, energy.z);
+    float bow = (1.0 - centered * centered) * mids
+        * mix(6.7, 7.8 * sin(3.14159 * centered), 0.5 + 0.5 * rhythm.w);
+    float scale = clamp(1.0 - 0.18 * bass + squash - 0.45 * pinch, 0.56, 2.8);
+    float shear = row * (centered * (4.0 * mids + 2.8 * squash) + 6.0 * pinch);
+    float inwardPull = 7.3 * centered * pinch;
+    float xShift = 0.0;
+    float yShift = 0.0;
+    float handoffAlpha = 1.0;
+    if (handoff.y != 0.0) {
+        float delay = 0.30 * u;
+        if (handoff.y > 0.0) {
+            float arrival = smoothstep(0.08 + delay, 0.67 + delay, handoff.x);
+            float lift = 1.0 - arrival;
+            xShift = -7.0 * lift;
+            yShift = 8.0 * lift;
+            scale *= 1.0 + 0.50 * lift;
+            handoffAlpha = arrival;
+        } else {
+            float leave = smoothstep(delay, 0.60 + delay, handoff.x);
+            xShift = 6.0 * leave;
+            yShift = -7.0 * leave;
+            scale *= 1.0 + 0.63 * leave;
+            handoffAlpha = 1.0 - leave;
+        }
+    }
+    float x = p.x - offset + shear + inwardPull + 3.0 + xShift;
+    float y = axis + (p.y - axis - bow - 1.8 * pinch * centered - yShift) * scale;
+    float fill = glyphs.eval(float2(x, y)).a;
+
+    float highlight = clamp(0.10 + 0.42 * hit * mix(front, inward, rhythm.z), 0.0, 0.69);
+    float3 ink = mix(mix(float3(0.95, 0.95, 0.98), color.rgb, 0.46), float3(1.0), highlight);
+    float echo = 0.0;
+    if (highs > 0.002) {
+        // The shifted edges separate toward opposite sides without disturbing the core.
+        float fringe = 1.2 + 6.1 * highs;
+        float direction = mix(-1.0, 1.0, smoothstep(-0.19, 0.19, row));
+        float accents = glyphs.eval(float2(x + direction * fringe, y - 1.35 * direction)).a;
+        echo = accents * (1.0 - fill) * highs * 0.88;
+    }
+    float edge = min(6.0, size.x * 0.18);
+    float fade = smoothstep(0.0, edge, p.x) * smoothstep(0.0, edge, size.x - p.x)
+        * smoothstep(0.0, 2.0, p.y) * smoothstep(0.0, 2.0, size.y - p.y);
+    float opacity = energy.w * fade * handoffAlpha;
+    return half4(half3((ink * fill + color.rgb * echo) * opacity), half((fill + echo) * opacity));
+}

@@ -32,6 +32,9 @@ use windows::{
 const NAME: &str = "Window Island";
 const FALLBACK_NAME: &str = "Window Island Receiver";
 const PORT: u16 = 39080;
+// The first of UxPlay's three consecutive TCP ports carries the mirror video data.
+// Its RTSP control port is PORT + 1 and is also opened by our readiness probe.
+pub(super) const MIRROR_VIDEO_PORT: u16 = PORT;
 const BACKEND_VERSION: &str = "0.3.0";
 
 pub(super) fn autostart_enabled() -> bool {
@@ -47,6 +50,89 @@ pub(super) fn set_autostart(enabled: bool) -> io::Result<()> {
     RegKey::predef(HKEY_CURRENT_USER)
         .create_subkey(r"Software\WindowIsland")
         .and_then(|(key, _)| key.set_value("AirPlayAutostart", &u32::from(enabled)))
+}
+
+pub(super) fn mirror_client_connected(pid: u32) -> Option<bool> {
+    client_connected_on_port(pid, MIRROR_VIDEO_PORT)
+}
+
+fn client_connected_on_port(pid: u32, port: u16) -> Option<bool> {
+    use windows::Win32::{
+        NetworkManagement::IpHelper::{MIB_TCP6ROW_OWNER_PID, MIB_TCPROW_OWNER_PID, MIB_TCP_STATE_ESTAB},
+        Networking::WinSock::{AF_INET, AF_INET6},
+    };
+    let established = MIB_TCP_STATE_ESTAB.0 as u32;
+    let matches = |row_pid, state, local_port: u32| {
+        row_pid == pid && state == established && u16::from_be(local_port as u16) == port
+    };
+    // Each address family uses the matching C row type returned by GetExtendedTcpTable.
+    let ipv4 = unsafe { matching_tcp_rows::<MIB_TCPROW_OWNER_PID>(AF_INET.0 as u32, |row| {
+        matches(row.dwOwningPid, row.dwState, row.dwLocalPort)
+    }) };
+    if ipv4 == Some(true) {
+        return ipv4;
+    }
+    let ipv6 = unsafe { matching_tcp_rows::<MIB_TCP6ROW_OWNER_PID>(AF_INET6.0 as u32, |row| {
+        matches(row.dwOwningPid, row.dwState, row.dwLocalPort)
+    }) };
+    if ipv6 == Some(true) { ipv6 } else { ipv4.zip(ipv6).map(|_| false) }
+}
+
+// Row must be the fixed-layout owner-PID row for this address family.
+unsafe fn matching_tcp_rows<Row>(family: u32, mut matches: impl FnMut(Row) -> bool) -> Option<bool> {
+    use windows::Win32::{
+        Foundation::ERROR_INSUFFICIENT_BUFFER,
+        NetworkManagement::IpHelper::{GetExtendedTcpTable, TCP_TABLE_OWNER_PID_CONNECTIONS},
+    };
+    let mut size = 0;
+    let result = unsafe {
+        GetExtendedTcpTable(None, &mut size, false, family, TCP_TABLE_OWNER_PID_CONNECTIONS, 0)
+    };
+    if result != ERROR_INSUFFICIENT_BUFFER.0 {
+        return None;
+    }
+    for _ in 0..3 {
+        if size < 4 || size > 4 * 1024 * 1024 {
+            return None;
+        }
+        let mut table = vec![0_u32; (size as usize).div_ceil(4)];
+        let result = unsafe {
+            GetExtendedTcpTable(Some(table.as_mut_ptr().cast()), &mut size, false, family,
+                TCP_TABLE_OWNER_PID_CONNECTIONS, 0)
+        };
+        if result == ERROR_INSUFFICIENT_BUFFER.0 {
+            continue;
+        }
+        if result != 0 || table[0] as usize > (table.len() * 4 - 4) / size_of::<Row>() {
+            return None;
+        }
+        // Both Win32 owner-PID tables start with a DWORD followed by fixed-size C rows.
+        let rows = unsafe { table.as_ptr().add(1).cast::<Row>() };
+        return Some((0..table[0] as usize).any(|index| {
+            matches(unsafe { rows.add(index).read_unaligned() })
+        }));
+    }
+    None
+}
+
+#[cfg(test)]
+mod video_connection_tests {
+    use super::*;
+    use std::net::TcpListener;
+
+    #[test]
+    fn only_a_live_connection_to_the_matching_video_receiver_counts() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let socket = listener.local_addr().unwrap();
+        let pid = std::process::id();
+        assert_eq!(client_connected_on_port(pid, socket.port()), Some(false));
+        let client = TcpStream::connect(socket).unwrap();
+        let (accepted, _) = listener.accept().unwrap();
+        assert_eq!(client_connected_on_port(pid, socket.port()), Some(true));
+        assert_eq!(client_connected_on_port(0, socket.port()), Some(false));
+        drop((client, accepted));
+        assert_eq!(client_connected_on_port(pid, socket.port()), Some(false));
+    }
 }
 
 pub struct Receiver {

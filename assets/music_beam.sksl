@@ -1,0 +1,35 @@
+// Local light coordinates: x crosses the beam, y runs away from the aperture.
+uniform float4 beam;     // length, aperture, opacity, highs
+uniform float4 event;    // position on beam, crest, is flash, flash strength
+uniform float4 source;
+uniform float4 fringe;
+
+half4 main(float2 p) {
+    float z = p.y / beam.x;
+    float width = 3.5 + beam.y * pow(z, 0.72);
+    if (event.z > 0.5) {
+        width = 4.0 + z * (11.0 + 8.0 * event.w);
+    }
+    float d = abs(p.x) / width;
+    if (d >= 1.0) { return half4(0.0); }
+    float a;
+    float3 color;
+    if (event.z > 0.5) {
+        float core = exp2(-d*d * 11.0);
+        float halo = (1.0 - smoothstep(0.0, 1.0, d)) * 0.34;
+        float falloff = (1.0 - smoothstep(0.10, 1.0, z)) * (0.91 + 0.09 * smoothstep(0.0, 0.12, z));
+        a = beam.z * falloff * min(1.0, 0.77 * core + halo);
+        color = mix(source.rgb, fringe.rgb, core * (0.96 - 0.23 * z));
+    } else {
+        float core = exp2(-d*d * 46.0);
+        float halo = (1.0 - smoothstep(0.0, 1.0, d)) * 0.71;
+        float packet = (z - event.x) / 0.23;
+        packet = max(0.0, 1.0 - packet * packet) * event.y;
+        float falloff = (0.70 + 0.30 * smoothstep(0.0, 0.09, z)) * (1.0 - z) * (1.0 - z);
+        a = beam.z * falloff * (halo + 0.29 * core) * (0.79 + packet * (0.46 + 0.77 * core));
+        color = mix(source.rgb, fringe.rgb, (1.0 - halo) * (0.20 + 0.38 * z));
+        color = mix(color, float3(0.99), core * (0.31 + 0.37 * packet + 0.21 * beam.w));
+    }
+    a = clamp(a, 0.0, 1.0);
+    return half4(half3(color * a), half(a));
+}

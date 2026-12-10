@@ -1,0 +1,147 @@
+// Perspective ray traces a deforming surface. Beads are evaluated in object space
+// so the grain follows the skin through rotations and folds.
+uniform float4 view;       // width, height, reveal, opacity
+uniform float4 motion;     // phase, hit, reveal shift, GPU detail
+uniform float4 audio;      // low, middle, high, radius
+uniform float4 palette;
+uniform float4 pearl;
+uniform float4 basisX;
+uniform float4 basisY;
+uniform float4 basisZ;
+uniform float4 foldA;      // moving dent direction and strength
+uniform float4 foldB;      // opposing fold direction and strength
+
+const float PI = 3.14159265;
+const float TAU = 6.28318531;
+
+float3 toBody(float3 p) {
+    return float3(dot(p, basisX.xyz), dot(p, basisY.xyz), dot(p, basisZ.xyz));
+}
+
+float hash(float2 p) {
+    float3 q = fract(p.xyx * 0.1031);
+    q += dot(q, q.yzx + 33.33);
+    return fract((q.x + q.y) * q.z);
+}
+
+float crestPhase(float3 n) {
+    return 5.2 * n.x + 3.8 * n.y - 2.1 * n.z - 2.0 * motion.x;
+}
+
+float deformation(float3 n) {
+    float a = smoothstep(0.35, 0.94, dot(n, foldA.xyz));
+    float b = smoothstep(0.44, 0.96, dot(n, foldB.xyz));
+    float crest = smoothstep(-0.15, 0.93, cos(crestPhase(n)));
+    float wave = (0.037 + 0.075 * audio.y + 0.071 * motion.y) * crest;
+    float returnWave = (0.013 + 0.041 * audio.x) * sin(3.2 * n.z - 2.1 * n.x + motion.x);
+    return wave + returnWave - 0.68 * foldA.w * a - 0.58 * foldB.w * b;
+}
+
+float distanceToSkin(float3 p) {
+    float r = max(0.0001, length(p));
+    return r - audio.w - deformation(p / r);
+}
+
+float3 beads(float3 direction) {
+    // Offset spherical rows place beads around the skin. A tangential flow
+    // displaces the cells coherently instead of changing their random seed.
+    float3 warp = float3(
+        sin(5.5 * direction.y - motion.x),
+        cos(5.8 * direction.z + motion.x),
+        sin(5.1 * direction.x - 2.0 * motion.x)
+    );
+    float3 flowAxis = normalize(float3(0.66, 0.48, -0.27));
+    float3 tangent = flowAxis - direction * dot(direction, flowAxis);
+    float push = sin(crestPhase(direction) - 0.42) * (0.018 + 0.048 * audio.y + 0.021 * motion.y);
+    float3 n = normalize(direction - tangent * push + (0.014 + 0.024 * audio.y) * warp);
+    float latitude = asin(clamp(n.y, -0.99999, 0.99999));
+    float rows = floor(mix(27.0, 39.0, smoothstep(18.0, 38.0, view.y * 0.46)) + 0.5);
+    float rowPos = min(rows - 0.0001, (latitude / PI + 0.5) * rows);
+    float row = floor(rowPos);
+    float ringLatitude = ((row + 0.5) / rows - 0.5) * PI;
+    float columns = max(4.0, floor((2.0 * rows) * cos(ringLatitude) + 0.5));
+    float longitude = atan(n.z, n.x + 0.00001);
+    float col = fract(longitude / TAU + 0.5) * columns + hash(float2(row, 6.7));
+    float key = mod(floor(col), columns);
+    float seed = hash(float2(key, row));
+    float2 drift = float2(sin(motion.x + 4.2 * seed), cos(2.0 * motion.x + 5.1 * seed))
+        * (0.032 + 0.077 * audio.y);
+    float2 jitter = (float2(hash(float2(key + 19.0, row)), hash(float2(key, row - 23.0))) - 0.5) * 0.21;
+    float2 local = float2(fract(col), fract(rowPos)) - 0.5 - drift - jitter;
+    float radius = 0.21 + 0.073 * seed + 0.019 * audio.z;
+    float2 surface = local / radius;
+    float d = length(surface);
+    float coverage = 1.0 - smoothstep(0.73, 1.19, d);
+    float dome = sqrt(max(0.0, 1.0 - d*d));
+    float light = max(0.0, 0.74 * dome - 0.43 * surface.x - 0.46 * surface.y);
+    float highlight = 1.0 - smoothstep(0.09, 0.58, length(surface - float2(-0.22, -0.26)));
+    return float3(coverage, light, highlight);
+}
+
+half4 main(float2 p) {
+    float reveal = smoothstep(0.0, 1.0, view.z);
+    float scale = max(2.0, min(view.y * 0.46, view.x * 0.42));
+    float2 uv = (p - float2(view.x * 0.5 - motion.z * (1.0 - reveal), 0.0)) / scale;
+    if (dot(uv, uv) > 1.30 * 1.30) { return half4(0.0); }
+
+    float3 eye = toBody(float3(0.0, 0.0, 4.1));
+    float3 ray = toBody(normalize(float3(uv, -4.1)));
+    float projection = dot(eye, ray);
+    float delta = projection * projection - dot(eye, eye) + 1.28 * 1.28;
+    if (delta <= 0.0) { return half4(0.0); }
+    float chord = sqrt(delta);
+    float depth = -projection - chord;
+    float limit = -projection + chord;
+    int steps = motion.w > 0.5 ? 21 : 18;
+    float threshold = max(0.008, 0.28 / scale);
+    float3 point = eye + ray * depth;
+    float d = 1.0;
+    // The envelope can slope steeply at a fold. A conservative step keeps
+    // the ray on the visible surface at silhouettes and around deeper dents.
+    for (int i = 0; i < 21; ++i) {
+        point = eye + ray * depth;
+        d = distanceToSkin(point);
+        if (d < threshold || depth > limit || i + 1 >= steps) { break; }
+        depth += max(threshold * 0.26, d * 0.56);
+    }
+    if (depth > limit || d >= threshold * 1.62) { return half4(0.0); }
+
+    const float e = 0.012;
+    const float3 a = float3(1.0, -1.0, -1.0);
+    const float3 b = float3(-1.0, -1.0, 1.0);
+    const float3 c = float3(-1.0, 1.0, -1.0);
+    const float3 k = float3(1.0, 1.0, 1.0);
+    float3 normal = normalize(a * distanceToSkin(point + a * e) + b * distanceToSkin(point + b * e)
+        + c * distanceToSkin(point + c * e) + k * distanceToSkin(point + k * e));
+    float3 lamp = toBody(normalize(float3(-0.54 + 0.34 * sin(motion.x), -0.72, 0.65)));
+    float3 fill = toBody(float3(0.63, 0.37, 0.39));
+    float lit = max(0.0, dot(normal, lamp));
+    float reflected = max(0.0, dot(normal, fill));
+    float facing = max(0.0, dot(normal, -ray));
+    float specular = pow(max(0.0, dot(normal, normalize(lamp - ray))), 18.0);
+    float radial = length(point);
+    float3 direction = point / radial;
+    float3 bead = beads(direction);
+    float crest = smoothstep(0.67, 1.0, cos(crestPhase(direction)));
+    float face = smoothstep(0.06, 0.72, facing);
+    float contact = 0.63 + 0.37 * smoothstep(-0.14, 0.045, radial - audio.w - d);
+    float luminance = (0.31 + 0.59 * lit + 0.37 * reflected) * (0.55 + 0.57 * bead.y) * contact;
+    float spark = bead.z * (0.22 * reflected + 0.78 * lit + 0.52 * specular)
+        * (0.64 + 0.36 * audio.z + crest * (0.17 + 0.48 * motion.y));
+    float3 ink = mix(palette.rgb * 0.76, pearl.rgb, min(0.82, luminance));
+    ink = mix(ink, float3(0.98, 0.99, 1.0), clamp(0.13 + spark + 0.46 * bead.y * face, 0.0, 0.93));
+    float opacity = bead.x * (0.55 + 0.45 * face) * (0.65 + 1.04 * luminance + 0.58 * spark);
+    opacity *= 1.0 - smoothstep(0.0, threshold * 1.62, d);
+    float front = min(1.0, opacity);
+    float back = 0.0;
+    float facingDepth = projection * projection - dot(eye, eye) + audio.w * audio.w;
+    if (facingDepth > 0.0 && front < 0.82) {
+        float3 farSide = normalize(eye + ray * (-projection + sqrt(facingDepth)));
+        float backBeads = beads(farSide).x;
+        back = backBeads * (1.0 - front) * (0.047 + 0.066 * audio.y)
+            * smoothstep(0.005, 0.20, facingDepth);
+    }
+    float visibility = reveal * view.w;
+    float3 color = ink * front + mix(palette.rgb, pearl.rgb, 0.42) * (back * 0.58);
+    return half4(half3(color * visibility), half((front + back) * visibility));
+}

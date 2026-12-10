@@ -8,6 +8,65 @@ const RETRY_DELAY: Duration = Duration::from_secs(5);
 const MEDIA_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_COVER_BYTES: u64 = 8 * 1024 * 1024;
 
+const ARTWORK_MAX_SIDE: i32 = 768;
+const ARTWORK_PREVIEW_SIDE: i32 = 160;
+type MediaProperties = windows::Media::Control::GlobalSystemMediaTransportControlsSessionMediaProperties;
+
+#[derive(Clone, Copy)]
+struct ArtworkRefresh {
+    generation: u64,
+    due: Instant,
+    pending: bool,
+    checks: u8,
+}
+
+impl ArtworkRefresh {
+    fn new(now: Instant) -> Self {
+        Self { generation: 0, due: now, pending: false, checks: 0 }
+    }
+
+    fn reset(&mut self, now: Instant) {
+        self.generation = self.generation.wrapping_add(1);
+        self.due = now;
+        self.pending = false;
+        self.checks = 0;
+    }
+
+    fn complete(&mut self, generation: u64, now: Instant, has_cover: bool) -> bool {
+        if generation != self.generation { return false; }
+        self.pending = false;
+        self.checks = self.checks.saturating_add(1);
+        self.due = now + match (self.checks, has_cover) {
+            (1, _) => Duration::from_millis(650),
+            (2, _) => Duration::from_millis(1800),
+            (_, false) => Duration::from_secs(8),
+            (_, true) => Duration::from_secs(30),
+        };
+        true
+    }
+}
+
+fn artwork_worker(wake: Weak<Sender<Action>>) ->
+    (Sender<(u64, MediaProperties, Option<Arc<Cover>>)>, Receiver<(u64, Option<Arc<Cover>>)>)
+{
+    let (send, jobs) = mpsc::channel::<(u64, MediaProperties, Option<Arc<Cover>>)>();
+    let (results, receive) = mpsc::channel();
+    thread::spawn(move || {
+        let Ok(_com) = wmi::COMLibrary::without_security() else { return };
+        while let Ok(mut job) = jobs.recv() {
+            while let Ok(newer) = jobs.try_recv() { job = newer; }
+            let (generation, properties, previous) = job;
+            let image = load_cover(&properties, previous.as_ref());
+            if results.send((generation, image)).is_err() { break; }
+            if let Some(wake) = wake.upgrade() {
+                let _ = wake.send(Action::Refresh);
+            }
+        }
+    });
+    (send, receive)
+}
+
+
 #[derive(Debug)]
 pub struct Cover {
     digest: [u8; 32],
@@ -23,7 +82,30 @@ impl PartialEq for Cover {
 }
 
 impl Cover {
+    pub(super) fn preview(cover: &Arc<Self>) -> Arc<Self> {
+        if cover.image.width().max(cover.image.height()) <= ARTWORK_PREVIEW_SIDE {
+            return cover.clone();
+        }
+        let Some(image) = fit_cover(cover.image.clone(), ARTWORK_PREVIEW_SIDE) else {
+            return cover.clone();
+        };
+        Arc::new(Self {
+            digest: cover.digest,
+            image: super::image_with_mipmaps(image),
+            blurred: cover.blurred.clone(),
+            palette: cover.palette,
+        })
+    }
+
+    pub(super) fn decode_preview(bytes: &[u8]) -> Option<Arc<Self>> {
+        Self::decode_at_size(bytes, None, ARTWORK_PREVIEW_SIDE)
+    }
+
     pub(super) fn decode(bytes: &[u8], previous: Option<&Arc<Self>>) -> Option<Arc<Self>> {
+        Self::decode_at_size(bytes, previous, ARTWORK_MAX_SIDE)
+    }
+
+    fn decode_at_size(bytes: &[u8], previous: Option<&Arc<Self>>, max_side: i32) -> Option<Arc<Self>> {
         let digest = Sha256::digest(bytes).into();
         if let Some(previous) = previous.filter(|cover| cover.digest == digest) {
             return Some(previous.clone());
@@ -36,11 +118,31 @@ impl Cover {
         {
             return None;
         }
-        let image = super::image_with_mipmaps(codec.get_image(None, None).ok()?);
+        let ratio = (max_side as f32 / size.width.max(size.height) as f32).min(1.0);
+        let native_size = codec.get_scaled_dimensions(ratio);
+        let info = codec.info().with_dimensions(native_size);
+        let decoded = codec.get_image(Some(info), None).or_else(|_| codec.get_image(None, None)).ok()?;
+        let image = super::image_with_mipmaps(fit_cover(decoded, max_side)?);
         let blurred = super::blurred_cover(&image);
         let palette = super::cover_gradient::Palette::from_cover(Some(&image));
         Some(Arc::new(Self { digest, image, blurred, palette }))
     }
+}
+
+fn fit_cover(image: skia_safe::Image, max_side: i32) -> Option<skia_safe::Image> {
+    let size = image.width().max(image.height());
+    if size <= max_side {
+        return Some(image);
+    }
+    let scale = max_side as f32 / size as f32;
+    let width = (image.width() as f32 * scale).round().max(1.0) as i32;
+    let height = (image.height() as f32 * scale).round().max(1.0) as i32;
+    let mut surface = skia_safe::surfaces::raster_n32_premul((width, height))?;
+    surface.canvas().draw_image_rect_with_sampling_options(
+        &image, None, skia_safe::Rect::from_wh(width as f32, height as f32),
+        skia_safe::CubicResampler::mitchell(), &skia_safe::Paint::default(),
+    );
+    Some(surface.image_snapshot())
 }
 
 struct WakeWorker(thread::Thread);
@@ -112,6 +214,34 @@ pub struct Track {
     pub end: i64,
     pub seekable: bool,
 }
+pub(crate) const POSITION_HORIZON: Duration = Duration::from_millis(750);
+
+impl Track {
+    pub fn position_at(&self, sampled_at: Instant, now: Instant) -> i64 {
+        let elapsed = if self.playing {
+            now.saturating_duration_since(sampled_at).min(POSITION_HORIZON).as_micros() as i64 * 10
+        } else {
+            0
+        };
+        let end = if self.end > self.start { self.end } else { i64::MAX };
+        self.position.saturating_add(elapsed).clamp(self.start, end)
+    }
+
+    pub fn position_jumped(&self, sampled_at: Instant, next: &Self, next_sampled_at: Instant) -> bool {
+        self.position_at(sampled_at, next_sampled_at).abs_diff(next.position) > 4_000_000
+    }
+
+    pub fn same_media(&self, other: &Self) -> bool {
+        self.source == other.source && self.title == other.title
+            && self.artist == other.artist && self.album == other.album
+    }
+}
+
+pub struct Observation {
+    pub track: Option<Track>,
+    pub sampled_at: Instant,
+}
+
 #[derive(Clone, Copy)]
 pub enum Action {
     Previous,
@@ -146,12 +276,16 @@ struct SessionEvents {
     session: Session,
     playback: Option<i64>,
     properties: Option<i64>,
+    timeline: Option<i64>,
 }
 
 impl Drop for SessionEvents {
     fn drop(&mut self) {
         if let Some(token) = self.playback {
             let _ = self.session.RemovePlaybackInfoChanged(token);
+        }
+        if let Some(token) = self.timeline {
+            let _ = self.session.RemoveTimelinePropertiesChanged(token);
         }
         if let Some(token) = self.properties {
             let _ = self.session.RemoveMediaPropertiesChanged(token);
@@ -161,7 +295,7 @@ impl Drop for SessionEvents {
 
 pub fn start(
     proxy: Option<winit::event_loop::EventLoopProxy<()>>,
-) -> (Receiver<Option<Track>>, Arc<Sender<Action>>) {
+) -> (Receiver<Observation>, Arc<Sender<Action>>) {
     let (tx, rx) = mpsc::channel();
     let (command_tx, command_rx) = mpsc::channel();
     let command_tx = Arc::new(command_tx);
@@ -174,7 +308,7 @@ pub fn start(
             if let Ok(manager) = Manager::RequestAsync().and_then(complete) {
                 break manager;
             }
-            if tx.send(None).is_err() {
+            if tx.send(Observation { track: None, sampled_at: Instant::now() }).is_err() {
                 return;
             }
             if let Some(proxy) = &proxy {
@@ -197,11 +331,16 @@ pub fn start(
         let mut watched: Option<SessionEvents> = None;
         let mut last: Option<Option<Track>> = None;
         let mut first = true;
-        let mut cover_retry = Instant::now();
-        let mut refresh_artwork = false;
+        let (cover_jobs, cover_results) = artwork_worker(sender.clone());
+        let mut artwork = ArtworkRefresh::new(Instant::now());
+        let mut previous_cover: Option<Arc<Cover>> = None;
+        let mut different_album = false;
         let mut metadata_failures = 0u8;
-        let publish = |track: &Option<Track>| {
-            if tx.send(track.clone()).is_err() {
+        let mut metadata_due = Instant::now();
+        let mut properties = None;
+        let mut last_sampled_at = Instant::now();
+        let publish = |track: &Option<Track>, sampled_at| {
+            if tx.send(Observation { track: track.clone(), sampled_at }).is_err() {
                 return false;
             }
             if let Some(proxy) = &proxy {
@@ -256,6 +395,9 @@ pub fn start(
                     playback: session
                         .PlaybackInfoChanged(&wake_on_change(sender.clone(), pending.clone(), None))
                         .ok(),
+                    timeline: session
+                        .TimelinePropertiesChanged(&wake_on_change(sender.clone(), pending.clone(), None))
+                        .ok(),
                     properties: session
                         .MediaPropertiesChanged(&wake_on_change(
                             sender.clone(), pending.clone(), Some(artwork_changed.clone()),
@@ -263,21 +405,25 @@ pub fn start(
                         .ok(),
                 });
             }
-            let props = session.as_ref().map(|session| session.TryGetMediaPropertiesAsync().and_then(complete)).transpose();
-            let props = match props {
-                Ok(props) => {
-                    metadata_failures = 0;
-                    props
+            let artwork_event = artwork_changed.swap(false, Ordering::AcqRel);
+            let now = Instant::now();
+            if session_changed || artwork_event || now >= metadata_due {
+                metadata_due = now + Duration::from_secs(1);
+                match session.as_ref().map(|session| session.TryGetMediaPropertiesAsync().and_then(complete)).transpose() {
+                    Ok(props) => {
+                        metadata_failures = 0;
+                        properties = props;
+                    }
+                    Err(_) if !session_changed && metadata_failures < 2 => {
+                        metadata_failures += 1;
+                        metadata_due = now + Duration::from_millis(250);
+                    }
+                    Err(_) => properties = None,
                 }
-                Err(_) if !session_changed && metadata_failures < 2 => {
-                    metadata_failures += 1;
-                    continue;
-                }
-                Err(_) => None,
-            };
-            refresh_artwork |= artwork_changed.swap(false, Ordering::AcqRel);
-            let mut fetch_cover = false;
-            let mut track = session.zip(props.as_ref()).and_then(|(session, props)| {
+            }
+            let now = Instant::now();
+            let props = properties.as_ref();
+            let mut track = session.zip(props).and_then(|(session, props)| {
                 let title = props.Title().ok()?.to_string();
                 if title.trim().is_empty() {
                     return None;
@@ -287,10 +433,8 @@ pub fn start(
                     .unwrap_or_default();
                 let artist = props.Artist().map(|v| v.to_string()).unwrap_or_default();
                 let album = props.AlbumTitle().map(|v| v.to_string()).unwrap_or_default();
-                let playing = session
-                    .GetPlaybackInfo()
-                    .ok()
-                    .and_then(|p| p.PlaybackStatus().ok())
+                let playback = session.GetPlaybackInfo().ok();
+                let playing = playback.as_ref().and_then(|p| p.PlaybackStatus().ok())
                     == Some(Playback::Playing);
                 let cached = last
                     .as_ref()
@@ -298,26 +442,24 @@ pub fn start(
                     .filter(|old| !session_changed && old.source == source && old.title == title
                         && old.artist == artist && old.album == album);
                 let cover = cached.and_then(|old| old.cover.clone());
-                fetch_cover = cached.is_none()
-                    || ((cover.is_none() || refresh_artwork) && Instant::now() >= cover_retry);
+
                 let timeline = session.GetTimelineProperties().ok();
                 let start = timeline
                     .as_ref()
                     .and_then(|t| t.StartTime().ok())
                     .map(|v| v.Duration)
-                    .unwrap_or(0);
+                    .unwrap_or_else(|| cached.map_or(0, |track| track.start));
                 let end = timeline
                     .as_ref()
                     .and_then(|t| t.EndTime().ok())
                     .map(|v| v.Duration)
-                    .unwrap_or(0);
-                let reported = timeline
-                    .as_ref()
-                    .and_then(|t| t.Position().ok())
-                    .map(|v| v.Duration)
-                    .unwrap_or(start);
+                    .filter(|&end| end > start)
+                    .unwrap_or_else(|| cached.map_or(0, |track| track.end));
+                let reported = timeline.as_ref().and_then(|t| t.Position().ok()).map(|v| v.Duration);
+                let fallback = cached.map_or(start, |track| track.position_at(last_sampled_at, now));
+                let reported_position = reported.unwrap_or(fallback);
                 // Timeline position is measured at LastUpdatedTime, not necessarily now.
-                let position = if playing {
+                let position = if playing && reported.is_some() {
                     let now = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
                         .ok()
@@ -328,19 +470,16 @@ pub fn start(
                         .and_then(|t| t.LastUpdatedTime().ok())
                         .map(|v| v.UniversalTime);
                     match (now, updated) {
-                        (Some(now), Some(updated)) if updated > 0 && now >= updated => reported
+                        (Some(now), Some(updated)) if updated > 0 && now >= updated => reported_position
                             .saturating_add(now - updated)
                             .min(if end > start { end } else { i64::MAX }),
-                        _ => reported,
+                        _ => reported_position,
                     }
                 } else {
-                    reported
+                    reported_position
                 };
                 let seekable = end > start
-                    && session
-                        .GetPlaybackInfo()
-                        .ok()
-                        .and_then(|info| info.Controls().ok())
+                    && playback.as_ref().and_then(|info| info.Controls().ok())
                         .and_then(|controls| controls.IsPlaybackPositionEnabled().ok())
                         .unwrap_or(false);
                 Some(Track {
@@ -356,27 +495,49 @@ pub fn start(
                     cover,
                 })
             });
-            if last.as_ref() != Some(&track) {
-                if !publish(&track) {
-                    break;
+            let previous = last.as_ref().and_then(Option::as_ref);
+            let changed = session_changed || match (previous, track.as_ref()) {
+                (Some(old), Some(new)) => !old.same_media(new),
+                (None, None) => false,
+                _ => true,
+            };
+            if changed {
+                if let Some(cover) = previous.and_then(|old| old.cover.clone()) {
+                    previous_cover = Some(cover);
                 }
-                last = Some(track.clone());
+                different_album = match (previous, track.as_ref()) {
+                    (Some(old), Some(new)) => old.source != new.source || old.album != new.album,
+                    _ => false,
+                };
+                artwork.reset(now);
+            } else if artwork_event {
+                artwork.checks = 0;
+                artwork.due = artwork.due.min(now + Duration::from_millis(180));
             }
-            if fetch_cover {
-                cover_retry = Instant::now() + RETRY_DELAY;
-                let previous = track.as_ref().and_then(|current| current.cover.as_ref());
-                if let Some(cover) = props.as_ref().and_then(|props| load_cover(props, previous)) {
-                    refresh_artwork = false;
-                    if let Some(current) = &mut track {
+            while let Ok((generation, cover)) = cover_results.try_recv() {
+                if !artwork.complete(generation, now, cover.is_some()) { continue; }
+                if let (Some(current), Some(cover)) = (&mut track, cover) {
+                    let is_previous = artwork.checks == 1 && different_album
+                        && previous_cover.as_ref() == Some(&cover);
+                    if !is_previous {
+                        previous_cover = Some(cover.clone());
                         current.cover = Some(cover);
                     }
-                    if last.as_ref() != Some(&track) {
-                        if !publish(&track) {
-                            break;
-                        }
-                        last = Some(track);
-                    }
                 }
+            }
+            if let (Some(current), Some(properties)) = (track.as_ref(), props) {
+                if !artwork.pending && now >= artwork.due {
+                    let cached = current.cover.clone().or_else(|| previous_cover.clone());
+                    artwork.pending = cover_jobs.send((artwork.generation, properties.clone(), cached)).is_ok();
+                    if !artwork.pending { artwork.due = now + RETRY_DELAY; }
+                }
+            } else {
+                previous_cover = None;
+            }
+            if last.as_ref() != Some(&track) {
+                if !publish(&track, now) { break; }
+                last = Some(track);
+                last_sampled_at = now;
             }
         }
         drop(watched);
@@ -413,9 +574,42 @@ fn load_cover(
 mod tests {
     use super::*;
     #[test]
+    fn sampled_media_clock_respects_pause_end_and_stale_samples() {
+        let mut track = Track {
+            source: String::new(), title: String::new(), artist: String::new(), album: String::new(),
+            playing: true, cover: None, position: 15_000_000, start: 5_000_000, end: 30_000_000, seekable: true,
+        };
+        let observed = Instant::now();
+        assert_eq!(track.position_at(observed, observed + Duration::from_millis(200)), 17_000_000);
+        assert_eq!(track.position_at(observed, observed + Duration::from_secs(3)), 22_500_000);
+        track.position = 29_000_000;
+        assert_eq!(track.position_at(observed, observed + Duration::from_millis(250)), track.end);
+        track.playing = false;
+        assert_eq!(track.position_at(observed, observed + Duration::from_secs(3)), 29_000_000);
+        let mut next = track.clone();
+        next.position -= 500_000;
+        assert!(!track.position_jumped(observed, &next, observed + Duration::from_millis(240)));
+        next.position = 10_000_000;
+        assert!(track.position_jumped(observed, &next, observed + Duration::from_millis(240)));
+    }
+
+    #[test]
     fn media_wait_returns_on_timeout_and_immediate_completion() {
         assert_eq!(wait_until(std::future::ready(7), Duration::ZERO), Some(7));
         assert_eq!(wait_until(std::future::pending::<()>(), Duration::from_millis(5)), None);
+    }
+
+    #[test]
+    fn artwork_refresh_rechecks_the_first_thumbnail_and_rejects_late_generations() {
+        let now = Instant::now();
+        let mut refresh = ArtworkRefresh::new(now);
+        refresh.reset(now);
+        assert!(refresh.complete(1, now, true));
+        assert_eq!(refresh.due - now, Duration::from_millis(650));
+        refresh.reset(now);
+        assert!(!refresh.complete(1, now, false));
+        assert!(refresh.complete(2, now, false));
+        assert_eq!(refresh.due - now, Duration::from_millis(650));
     }
 
     #[test]
@@ -425,6 +619,8 @@ mod tests {
 
         assert!(Cover::decode(b"not an image", None).is_none());
         assert!(Cover::decode(png((4097, 1)).as_bytes(), None).is_none());
+        let large = Cover::decode(png((1200, 900)).as_bytes(), None).unwrap();
+        assert_eq!((large.image.width(), large.image.height()), (768, 576));
         let ordinary = png((64, 64));
         let cover = Cover::decode(ordinary.as_bytes(), None).expect("cover decodes");
         assert_eq!(cover.image.width(), 64);
@@ -439,7 +635,7 @@ mod tests {
         let state = receiver
             .recv_timeout(Duration::from_secs(10))
             .expect("media worker did not report");
-        if let Some(track) = state {
+        if let Some(track) = state.track {
             assert!(!track.title.trim().is_empty());
         }
         drop(commands);

@@ -1,0 +1,105 @@
+// Perspective rays intersect nine independently tilted, translucent ellipsoids.
+uniform float4 view;       // width, height, reveal, opacity
+uniform float4 frame;      // phase, onset, reveal shift, reserved
+uniform float4 accent;
+uniform float4 pearl;
+uniform float4 axis[9];     // unit normal and axial compression
+uniform float4 shell[9];    // center in xyz, equatorial radius
+uniform float4 audio[9];    // band energy and layer index
+
+float hash(float2 p) {
+    float3 q = fract(p.xyx * 0.1031);
+    q += dot(q, q.yzx + 33.33);
+    return fract((q.x + q.y) * q.z);
+}
+
+float dust(float2 p) {
+    float2 cell = floor(p);
+    float h = hash(cell);
+    float2 jitter = (float2(hash(cell + 9.0), hash(cell - 4.0)) - 0.5) * 0.38;
+    float d = length(fract(p) - 0.5 - jitter);
+    return (1.0 - smoothstep(0.10, 0.29 + 0.06 * h, d)) * (0.50 + 0.50 * h);
+}
+
+float3 shade(float3 p, float3 axisNormal, float3 cameraRay, float4 state, float compression, float radius) {
+    float band = state.x;
+    float layer = state.y;
+    float3 local = p / radius;
+    float3 normal = normalize(p + axisNormal * dot(axisNormal, p) * compression);
+    float silhouette = 1.0 - abs(dot(normal, cameraRay));
+    float edge = silhouette * silhouette;
+    float rim = edge * edge * silhouette;
+    float latitude = dot(local, axisNormal);
+    float wave = sin(4.3 * local.x + 3.2 * local.y - 5.7 * local.z + frame.x + layer * 1.37);
+    float curl = latitude + (0.14 + 0.26 * band) * wave + 0.22 * sin(layer);
+    float ridge = exp2(-84.0 * curl * curl);
+    float pores = dust(float2(local.x + 0.36 * local.z, local.y - 0.45 * local.z) * 20.0 + layer * float2(9.2, 4.7));
+    float facing = 0.55 + 0.45 * clamp(dot(normal, float3(-0.57, -0.54, 0.60)), 0.0, 1.0);
+    float density = (0.012 + 0.085 * edge + 0.32 * rim + (0.25 + 0.44 * band) * ridge)
+        * (0.25 + 0.99 * pores) * facing;
+    float glint = (0.53 + 0.47 * pores) * max(rim * 0.92, ridge);
+    return float3(density, glint, pores);
+}
+
+half4 main(float2 p) {
+    float show = smoothstep(0.0, 1.0, view.z);
+    float scale = max(2.0, min(view.y * 0.47, view.x * 0.43));
+    float2 uv = (p - float2(view.x * 0.5 - frame.z * (1.0 - show), 0.0)) / scale;
+    float radial = length(uv);
+    if (radial > 1.21) { return half4(0.0); }
+
+    // Projection and intersections are in 3D. A ray collects the distant and near
+    // faces separately, so a sheet facing the viewer can hide the sheets behind it.
+    float3 eye = float3(0.0, 0.0, 3.7);
+    float3 ray = float3(uv, -3.7);
+    float rayPower = dot(ray, ray);
+    float3 rayUnit = ray * inversesqrt(rayPower);
+    float3 nearColor = float3(0.0);
+    float3 farColor = float3(0.0);
+    float nearWeight = 0.0;
+    float farWeight = 0.0;
+    float hollow = mix(0.14, 1.0, smoothstep(0.22, 0.77, radial));
+    for (int i = 0; i < 9; ++i) {
+        float3 n = axis[i].xyz;
+        float k = axis[i].w;
+        float3 origin = eye - shell[i].xyz;
+        float radius = shell[i].w;
+        float un = dot(ray, n);
+        float vn = dot(origin, n);
+        float a = rayPower + k * un * un;
+        float b = dot(origin, ray) + k * vn * un;
+        float c = dot(origin, origin) + k * vn * vn - radius * radius;
+        float delta = b * b - a * c;
+        if (delta <= 0.0) { continue; }
+        float extent = sqrt(delta);
+        float edgeFade = smoothstep(0.0, a * 0.0025, delta);
+        float nearT = (-b - extent) / a;
+        float farT = (-b + extent) / a;
+
+        float4 state = audio[i];
+        float3 front = shade(origin + nearT * ray, n, rayUnit, state, k, radius);
+        float3 rear;
+        if (frame.w > 0.5 && extent >= 0.13) {
+            rear = shade(origin + farT * ray, n, rayUnit, state, k, radius);
+        } else {
+            // In the raster renderer the back retains the front's grain,
+            // while distance attenuates it before the depth blend.
+            rear = front * float3(0.82, 0.0, 0.85);
+        }
+        float strong = 0.62 + 0.52 * state.x;
+        float frontGain = front.x * strong * edgeFade;
+        float rearGain = rear.x * strong * edgeFade * 0.54;
+        float3 material = mix(accent.rgb * 0.56, pearl.rgb, 0.14 + 0.17 * state.x);
+        float3 shininess = mix(material, float3(0.98, 0.99, 1.0), min(0.97, 0.22 + front.y * 0.73));
+        float depth = mix(0.63, 1.25, clamp((1.12 - nearT) * 2.65, 0.0, 1.0));
+        nearColor += shininess * (frontGain * depth);
+        farColor += mix(accent.rgb * 0.40, accent.rgb, rear.z * 0.52) * rearGain;
+        nearWeight += frontGain * depth;
+        farWeight += rearGain;
+    }
+    float transmittance = exp2(-1.75 * nearWeight);
+    float density = (nearWeight + farWeight * transmittance) * hollow;
+    float3 tint = (nearColor + farColor * transmittance) / max(0.0001, nearWeight + farWeight * transmittance);
+    float alpha = (1.0 - exp2(-density * 3.8)) * show * view.w;
+    return half4(half3(tint * alpha), half(alpha));
+}

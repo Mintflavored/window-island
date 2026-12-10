@@ -1,0 +1,42 @@
+// A red signal with diagonal folds under coarse horizontal video lines.
+uniform float4 frame;
+uniform float4 audio;
+uniform float2 size;
+uniform float4 coverColor;
+
+float hash(float2 p) {
+    float3 q = fract(p.xyx * 0.1031);
+    q += dot(q, q.yzx + 33.33);
+    return fract((q.x + q.y) * q.z);
+}
+
+half4 main(float2 uv) {
+    float phase = frame.x;
+    float kick = frame.y;
+    float rows = max(4.0, size.y / 2.45);
+    float row = floor(uv.y * rows);
+    float jitter = hash(float2(row, 4.0)) - 0.5;
+    float x = uv.x + jitter * (0.01 + 0.055 * audio.y + 0.08 * kick);
+    float drift = sin(phase) * 0.09;
+    float bend = uv.y - (0.60 + drift) * x
+        + 0.17 * sin(5.0 * x - 4.0 * uv.y + phase)
+        + audio.y * 0.12 * sin(13.0 * x + 3.0 * uv.y - phase);
+    float carrier = sin(16.0 * bend - 0.65 * cos(8.0 * x + phase) - 3.2 * kick);
+    float fold = smoothstep(-0.54, 0.73, carrier);
+    float ridge = pow(max(0.0, carrier), 5.0);
+    float scan = 0.23 + 0.77 * smoothstep(0.03, 0.80, 1.0 - abs(fract(uv.y * rows) * 2.0 - 1.0));
+    float grit = hash(floor(float2(x * max(86.0, size.x * 0.8), uv.y * rows * 2.0)));
+    float signal = (0.08 + 0.56 * fold + 0.37 * ridge)
+        * (0.47 + 0.36 * audio.x + 0.68 * kick + 0.17 * frame.z);
+    signal *= 0.79 + 0.21 * sin(x * 9.0 - uv.y * 3.0 + phase);
+    signal += (grit - 0.5) * (0.08 + 0.22 * audio.z);
+    if (audio.w > 0.5) {
+        float dropout = hash(float2(floor(x * 26.0 + jitter), row));
+        signal *= 0.60 + 0.40 * smoothstep(0.03, 0.30, dropout);
+    }
+    float shade = 0.88 - 0.40 * (1.0 - smoothstep(0.03, 0.36, abs(uv.x - 0.47)));
+    shade *= 1.0 - 0.37 * smoothstep(0.51, 0.69, uv.x);
+    float3 phosphor = mix(float3(1.0, 0.20, 0.145), coverColor.rgb * 0.77, coverColor.a);
+    float3 color = float3(0.025, 0.005, 0.008) + phosphor * max(0.0, signal) * scan * shade;
+    return half4(half3(clamp(color, 0.0, 1.0) * frame.w), half(frame.w));
+}

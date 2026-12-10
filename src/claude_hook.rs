@@ -76,7 +76,7 @@ fn parse_request(input: &Value) -> Option<(Question, Vec<String>, bool)> {
             _ => return None,
         };
         let opts = q["options"].as_array()?;
-        if opts.len() > 3 {
+        if opts.len() > 4 {
             return None;
         }
         let mut names = Vec::new();
@@ -381,6 +381,22 @@ mod tests {
             text["hookSpecificOutput"]["updatedInput"]["answers"]["Вопрос?"],
             "два  пробела"
         );
+    }
+
+    #[test]
+    fn supports_all_four_choices_in_a_single_question() {
+        let input = json!({
+            "hook_event_name": "PreToolUse",
+            "tool_name": "AskUserQuestion",
+            "tool_input": {"questions": [{
+                "question": "Choose?",
+                "options": [{"label": "A"}, {"label": "B"}, {"label": "C"}, {"label": "D"}]
+            }]}
+        });
+        let (question, names, permission) = parse_request(&input).unwrap();
+        assert_eq!(question.options, ["A", "B", "C", "D"]);
+        let answer = output(&input, &names, permission, Answer::Choice(3)).unwrap();
+        assert_eq!(answer["hookSpecificOutput"]["updatedInput"]["answers"]["Choose?"], "D");
     }
 
     #[test]

@@ -10,7 +10,8 @@ use windows::core::Interface;
 use windows::Win32::{
     Foundation::CloseHandle,
     Media::Audio::{
-        eCapture, eConsole, eRender, AudioSessionStateExpired, Endpoints::IAudioEndpointVolume,
+        eCapture, eConsole, eRender, AudioSessionStateActive, AudioSessionStateExpired,
+        Endpoints::IAudioEndpointVolume,
         IAudioSessionControl2, IAudioSessionManager2, IMMDevice, IMMDeviceEnumerator,
         ISimpleAudioVolume, MMDeviceEnumerator, DEVICE_STATE_ACTIVE,
     },
@@ -62,7 +63,7 @@ pub enum Command {
     SetBrightness(u8, u64),
     SetSession(String, u8, u64),
     ToggleSession(String),
-    AdjustApplication { pid: u32, delta: i16, request: u64 },
+    AdjustWheelVolume { pid: Option<u32>, delta: i16, request: u64 },
     ToggleMute,
     ToggleMicrophone,
     SelectDevice(String),
@@ -124,11 +125,12 @@ fn read_volume() -> Option<(u8, bool)> {
 unsafe fn sessions() -> windows::core::Result<Vec<(Session, ISimpleAudioVolume)>> {
     let enumerator: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
     let device = enumerator.GetDefaultAudioEndpoint(eRender, eConsole)?;
-    device_sessions(&device)
+    device_sessions(&device, false)
 }
 
 unsafe fn device_sessions(
     device: &IMMDevice,
+    active_only: bool,
 ) -> windows::core::Result<Vec<(Session, ISimpleAudioVolume)>> {
     let manager: IAudioSessionManager2 = device.Activate(CLSCTX_ALL, None)?;
     let list = manager.GetSessionEnumerator()?;
@@ -137,7 +139,8 @@ unsafe fn device_sessions(
         let Ok(control) = list.GetSession(i) else {
             continue;
         };
-        if control.GetState().ok() == Some(AudioSessionStateExpired) {
+        let state = control.GetState().ok();
+        if state == Some(AudioSessionStateExpired) || (active_only && state != Some(AudioSessionStateActive)) {
             continue;
         }
         let Ok(control2) = control.cast::<IAudioSessionControl2>() else {
@@ -241,9 +244,12 @@ unsafe fn process_parents() -> HashMap<u32, u32> {
     parents
 }
 
-unsafe fn adjust_application(pid: u32, delta: i16) -> Result<AppVolume, &'static str> {
+fn volume_after_scroll(current: u8, delta: i16) -> u8 {
+    (i32::from(current) + i32::from(delta)).clamp(0, 100) as u8
+}
+
+unsafe fn adjust_application(pid: u32, delta: i16) -> Result<Option<AppVolume>, &'static str> {
     let unavailable = "Не удалось изменить громкость";
-    let path = process_path(pid).ok_or("Приложение недоступно")?;
     let enumerator: IMMDeviceEnumerator =
         CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).map_err(|_| unavailable)?;
     let devices = enumerator
@@ -258,7 +264,7 @@ unsafe fn adjust_application(pid: u32, delta: i16) -> Result<AppVolume, &'static
         let Ok(device) = devices.Item(index) else {
             continue;
         };
-        let Ok(sessions) = device_sessions(&device) else {
+        let Ok(sessions) = device_sessions(&device, true) else {
             continue;
         };
         for (session, volume) in sessions {
@@ -266,7 +272,7 @@ unsafe fn adjust_application(pid: u32, delta: i16) -> Result<AppVolume, &'static
                 continue;
             }
             found = true;
-            let level = (i16::from(session.volume) + delta).clamp(0, 100) as u8;
+            let level = volume_after_scroll(session.volume, delta);
             if level == session.volume
                 || volume
                     .SetMasterVolume(f32::from(level) / 100.0, std::ptr::null())
@@ -278,21 +284,46 @@ unsafe fn adjust_application(pid: u32, delta: i16) -> Result<AppVolume, &'static
             }
         }
     }
-    let level = highest.ok_or(if found {
-        unavailable
-    } else {
-        "Нет звуковой сессии"
-    })?;
-    let name = path
-        .file_stem()
+    let Some(level) = highest else {
+        return if found { Err(unavailable) } else { Ok(None) };
+    };
+    let path = process_path(pid);
+    let name = path.as_deref().and_then(|path| path.file_stem())
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| "Приложение".into());
-    Ok(AppVolume {
+    Ok(Some(AppVolume {
         name,
-        path: Some(path),
+        path,
         level,
         previous_level,
         muted: all_muted,
+    }))
+}
+
+unsafe fn adjust_wheel_volume(pid: Option<u32>, delta: i16) -> Result<AppVolume, &'static str> {
+    if let Some(pid) = pid {
+        if let Some(volume) = adjust_application(pid, delta)? {
+            return Ok(volume);
+        }
+    }
+
+    let unavailable = "Громкость недоступна";
+    let endpoint = audio().map_err(|_| unavailable)?;
+    let previous = endpoint.GetMasterVolumeLevelScalar().map_err(|_| unavailable)?;
+    let previous_level = (previous.clamp(0.0, 1.0) * 100.0).round() as u8;
+    let desired = volume_after_scroll(previous_level, delta);
+    if desired != previous_level {
+        endpoint.SetMasterVolumeLevelScalar(f32::from(desired) / 100.0, std::ptr::null())
+            .map_err(|_| "Не удалось изменить громкость")?;
+    }
+    let level = (endpoint.GetMasterVolumeLevelScalar().map_err(|_| unavailable)?
+        .clamp(0.0, 1.0) * 100.0).round() as u8;
+    Ok(AppVolume {
+        name: "Громкость системы".into(),
+        path: None,
+        level,
+        previous_level,
+        muted: endpoint.GetMute().map_err(|_| unavailable)?.as_bool(),
     })
 }
 fn read_sessions() -> Vec<Session> {
@@ -408,12 +439,12 @@ pub fn start(
                         }
                     }
                 },
-                Ok(Command::AdjustApplication {
+                Ok(Command::AdjustWheelVolume {
                     pid,
                     delta,
                     request,
                 }) => {
-                    status.app_volume = Some((request, unsafe { adjust_application(pid, delta) }));
+                    status.app_volume = Some((request, unsafe { adjust_wheel_volume(pid, delta) }));
                 }
                 Ok(Command::ToggleSession(id)) => unsafe {
                     if let Ok(list) = sessions() {
@@ -501,6 +532,32 @@ mod tests {
         assert!(!belongs_to_application(10, 1, &parents));
         assert!(!belongs_to_application(20, 1, &parents));
         assert!(!belongs_to_application(0, 1, &parents));
+    }
+
+    #[test]
+    fn scroll_volume_stays_within_the_supported_range() {
+        assert_eq!(volume_after_scroll(49, 5), 54);
+        assert_eq!(volume_after_scroll(98, 5), 100);
+        assert_eq!(volume_after_scroll(2, -5), 0);
+    }
+
+    #[test]
+    fn wheel_command_without_app_audio_uses_the_system_endpoint() {
+        let (rx, commands) = start(None);
+        let initial = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        if initial.volume.is_none() {
+            return;
+        }
+        // A zero-step command verifies the route without changing the user's volume.
+        commands.send(Command::AdjustWheelVolume {
+            pid: Some(std::process::id()), delta: 0, request: 1,
+        }).unwrap();
+        let reply = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        let (id, result) = reply.app_volume.unwrap();
+        let volume = result.ok().expect("system volume feedback");
+        assert_eq!(id, 1);
+        assert_eq!(volume.name, "Громкость системы");
+        assert_eq!(volume.previous_level, volume.level);
     }
 
     #[test]

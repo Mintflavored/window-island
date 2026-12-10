@@ -1,0 +1,193 @@
+// Frequency-driven visualizer styles.
+uniform float4 geometry;   // span, height, count, preset
+uniform float4 animation;  // visibility, music mode amount, reveal shift, opacity
+uniform float4 accent;
+uniform float4 sheen;
+uniform float4 motion; // accumulated phase, onset envelope, bass, mids
+uniform float4 eclipse; // eclipse split, GPU detail, dust expansion, highs
+uniform float4 bandsA;
+uniform float4 bandsB;
+uniform float4 bandsC;
+uniform float4 bandsD;
+
+float component(float4 bands, float i) {
+    if (i < 1.0) { return bands.x; }
+    if (i < 2.0) { return bands.y; }
+    if (i < 3.0) { return bands.z; }
+    return bands.w;
+}
+
+float band(float i) {
+    i = clamp(i, 0.0, geometry.z - 1.0);
+    if (i < 4.0) { return component(bandsA, i); }
+    if (i < 8.0) { return component(bandsB, i - 4.0); }
+    if (i < 12.0) { return component(bandsC, i - 8.0); }
+    return component(bandsD, i - 12.0);
+}
+
+float sampleBand(float t) {
+    float at = clamp(t, 0.0, 1.0) * (geometry.z - 1.0);
+    return mix(band(floor(at)), band(floor(at) + 1.0), smoothstep(0.0, 1.0, fract(at)));
+}
+
+float hash(float2 p) {
+    float3 q = fract(p.xyx * 0.1031);
+    q += dot(q, q.yzx + 33.33);
+    return fract((q.x + q.y) * q.z);
+}
+
+float grains(float2 p) {
+    float2 cell = floor(p);
+    float h = hash(cell);
+    float2 shift = (float2(hash(cell + 7.0), hash(cell - 11.0)) - 0.5) * 0.31;
+    float d = length(fract(p) - 0.5 - shift);
+    float radius = 0.22 + 0.13 * h;
+    float core = 1.0 - smoothstep(radius * 0.64, radius, d);
+    return core * (0.69 + 0.31 * h);
+}
+
+float stroke(float d, float halfWidth) {
+    return 1.0 - smoothstep(max(0.0, halfWidth - 0.45), halfWidth + 0.45, abs(d));
+}
+
+half4 main(float2 p) {
+    float n = geometry.z - 1.0;
+    float pitch = geometry.x / geometry.z;
+    float fromLeft = clamp(p.x / geometry.x, 0.0, 1.0);
+    float delay = 0.20 * fromLeft;
+    float show = smoothstep(0.0, 1.0, (animation.x - delay) / (1.0 - delay));
+    float x = p.x + animation.z * (1.0 - show);
+    float y = p.y;
+    float u = clamp(x / geometry.x, 0.0, 1.0);
+    float h = geometry.y;
+    float level = sampleBand(u);
+    float opacity = 0.0;
+    float glint = 0.0;
+    float corona = 0.0;
+    if (geometry.w > 6.5) {
+        // Rounded bars use the original 55-percent duty cycle and reveal.
+        float spacing = geometry.x / (n + 0.55);
+        float radius = 0.275 * spacing;
+        float i = clamp(floor(x / spacing + 0.225), 0.0, n);
+        level = band(i);
+        float dx = x - (i + 0.275) * spacing;
+        float halfHeight = (1.25 + 0.5 * (h - 2.5) * level) * show;
+        float r = min(radius, halfHeight);
+        float2 q = abs(float2(dx, y)) - float2(radius, halfHeight) + r;
+        float distance = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
+        opacity = 1.0 - smoothstep(-0.45, 0.45, distance);
+    } else if (geometry.w < 0.5) {
+        // Lens silhouettes almost touch at the center and open toward both ends.
+        float cell = x / pitch - 0.5;
+        float i = clamp(floor(cell + 0.5), 0.0, n);
+        level = band(i);
+        float dx = x - pitch * (i + 0.5);
+        float envelope = max(0.0, sin(u * 3.14159265));
+        float a = pitch * (0.18 + 0.31 * envelope + 0.12 * level);
+        float b = (1.5 + h * (0.11 * envelope + 0.34 * level)) * show;
+        float yNorm = y / max(0.5, b);
+        float lens = 1.0 - smoothstep(a - 0.48, a + 0.48, abs(dx) + 0.80 * a * yNorm * yNorm);
+        opacity = lens * (0.65 + 0.35 * envelope);
+        glint = stroke(dx + 0.44 * a, 0.40) * 0.22 * lens;
+    } else if (geometry.w < 1.5) {
+        // Ink forms a continuous pressure trace, with fine strokes from the peaks.
+        float edge = smoothstep(0.0, 0.14, u) * smoothstep(0.0, 0.15, 1.0 - u);
+        float beat = sampleBand(u * 0.91 + 0.05);
+        float center = h * 0.10 * (level - beat) * edge;
+        float body = (0.65 + h * (0.26 * level + 0.06 * beat)) * show * edge;
+        float d = abs(y - center);
+        float core = 1.0 - smoothstep(body - 0.5, body + 0.65, d);
+        float grain = hash(float2(floor(x * 1.35), 9.0));
+        float drip = 1.0 - smoothstep(body, body + (2.5 + h * 0.18 * level) * grain, d);
+        opacity = edge * max(core * (0.58 + 0.39 * level), drip * grain * (y > center ? 0.33 : 0.13));
+        glint = edge * 0.21 * stroke(d - body * 0.71, 0.53);
+    } else {
+        float low = motion.z;
+        float mid = motion.w;
+        float high = eclipse.w;
+        const float PI = 3.14159265;
+        float phase = motion.x;
+        float hit = motion.y;
+        float scale = max(2.0, min(h * 0.46, geometry.x * 0.43));
+        float2 center = float2(0.5 * geometry.x, 0.0);
+        float2 q = (float2(x, y) - center) / scale;
+        float r = length(q);
+        if (r > 1.33) { return half4(0.0); }
+        float angle = atan(q.y, q.x + 0.00001);
+        level = sampleBand(abs(angle) / PI);
+        if (geometry.w < 3.5) {
+            float split = smoothstep(0.0, 1.0, eclipse.x);
+            float tilt = 0.50 + 0.42 * sin(phase);
+            float2 axis = float2(cos(tilt), sin(tilt));
+            float2 plane = float2(dot(q, axis), dot(q, float2(-axis.y, axis.x)));
+            float wash = clamp(0.29 * low + 0.40 * mid + 0.37 * high + 0.32 * hit, 0.0, 1.0);
+
+            // The dark centers outpace the edge as a single skin stretches into two.
+            float separation = 0.57 * split;
+            float radius = mix(0.88 + 0.036 * low, 0.44 + 0.04 * low, split);
+            float nearEdge = length(float2(abs(plane.x) - separation, plane.y)) - radius;
+            float farEdge = length(float2(abs(plane.x) + separation, plane.y)) - radius;
+            float neckWidth = max(0.001, 0.44 * sin(PI * split));
+            float join = max(0.0, neckWidth - (farEdge - nearEdge));
+            float edge = nearEdge - 0.25 * join * join / neckWidth;
+            float inside = 1.0 - smoothstep(-0.02, 0.035, edge);
+            float rim = stroke(edge * scale, 0.54 + 0.16 * wash);
+
+            float2 bend = plane;
+            bend.y -= (0.17 + 0.20 * mid) * (1.0 - split) * sin(4.1 * plane.x + 0.55 * sin(phase));
+            float centerOffset = mix(0.31 + 0.05 * low, separation, split);
+            float2 left = bend + float2(centerOffset, 0.0);
+            float2 right = bend - float2(centerOffset, 0.0);
+            float hole = min(length(left), length(right));
+            float inner = smoothstep(mix(0.11, 0.09, split), mix(0.65, 0.40, split) + 0.075 * wash, hole);
+            float2 flow = mix(left, right, smoothstep(-0.17, 0.17, bend.x));
+            float lobeAngle = atan(flow.y, flow.x + 0.00001);
+            float curl = lobeAngle + (0.63 + 1.12 * wash) * hole
+                + 0.32 * sin(2.0 * lobeAngle - phase + 4.2 * hole);
+            float thread = 0.58 + 0.26 * cos(29.0 * curl - 13.0 * hole + phase);
+            if (eclipse.y > 0.5) {
+                thread += 0.15 * sin(49.0 * curl + 21.0 * hole - 2.0 * phase);
+            }
+            float neckGlow = exp2(-15.0 * bend.x * bend.x - 3.4 * bend.y * bend.y)
+                * (0.22 + 0.78 * sin(PI * split)) * (1.0 - smoothstep(0.58, 0.96, split));
+            float veil = inner * thread * inside * (0.36 + 0.64 * wash);
+            float feather = exp2(-abs(edge) * (19.0 - 8.0 * wash))
+                * (0.39 + 0.61 * abs(cos(lobeAngle + phase)));
+            float bridge = neckGlow * inside * (0.32 + 0.62 * wash) * (0.46 + 0.54 * thread);
+            float rimLight = 0.55 + 0.45 * abs(cos(lobeAngle - tilt + 0.32 * sin(phase)));
+            opacity = 0.72 * rim * rimLight + 0.28 * feather + 0.76 * veil + 0.58 * bridge;
+            glint = 0.94 * rim * rimLight + 0.68 * veil + 0.73 * bridge;
+            corona = 0.21 * feather + 0.56 * veil;
+        } else if (geometry.w < 4.5) {
+            // Light grains travel farther on an onset. A slower layer remains in the core.
+            float burst = eclipse.z;
+            float2 swirl = float2(sin(3.2 * q.y + phase), cos(3.3 * q.x - phase));
+            float2 core = q / (0.78 + 0.15 * low + 0.16 * burst) + 0.048 * swirl;
+            core.y -= 0.17 * sin(phase) * core.x;
+            float f = dot(core, core);
+            float density = exp2(-1.57 * f) * (1.0 - smoothstep(0.74, 1.42, f));
+
+            float2 pixels = q * scale;
+            float nearGrain = grains(pixels * (0.66 / (1.0 + 0.10 * burst)) - 1.41 * swirl);
+            float farGrain = grains(pixels * (1.12 / (1.0 + 0.38 * burst))
+                + float2(13.2, 0.8) + (2.1 + 1.3 * mid) * swirl);
+            float haloRange = 0.75 + 0.44 * burst + 0.07 * high;
+            float halo = (1.0 - smoothstep(0.27, haloRange, r)) * (0.38 + 0.62 * burst);
+            float foreground = 1.96 * density * nearGrain * (0.95 + 0.31 * low);
+            float background = 1.04 * farGrain * halo * (0.60 + 0.40 * high);
+            opacity = max(foreground, background);
+            glint = min(1.0, max(1.72 * nearGrain, 0.94 * farGrain * halo));
+        }
+    }
+    float across = smoothstep(0.0, 1.0, u);
+    float face = 1.0 - smoothstep(-1.0, 1.0, y / max(1.4, h * (0.13 + 0.34 * level)));
+    float value = 0.77 + 0.17 * across + 0.12 * face + 0.03 * level;
+    float3 color = min(accent.rgb * value, float3(1.0));
+    color = mix(color, sheen.rgb, (0.10 * face * face + 0.45 * glint) * mix(0.62, 1.0, animation.y));
+    if (geometry.w >= 1.5 && geometry.w < 4.5) {
+        color = mix(color, float3(0.98, 0.98, 1.0), clamp(glint * 0.68, 0.0, 0.84));
+        color = mix(color, mix(accent.rgb, sheen.rgb, 0.64), 0.48 * clamp(corona, 0.0, 1.0));
+    }
+    float alpha = clamp(opacity * show * animation.w, 0.0, 1.0);
+    return half4(half3(color * alpha), half(alpha));
+}

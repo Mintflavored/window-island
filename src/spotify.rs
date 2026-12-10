@@ -1,3 +1,9 @@
+mod playback;
+mod preload;
+
+pub use preload::Upcoming;
+use preload::preload_queue;
+
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -223,7 +229,7 @@ pub enum Action {
     Connect,
     ToggleSaved { uri: String, saved: bool },
     Disconnect,
-    TrackChanged(Option<(String, String)>),
+    PlaybackObserved { track: Option<(String, String)>, playing: bool },
 }
 #[derive(Deserialize)]
 struct Token {
@@ -419,7 +425,7 @@ fn authorize(
         .append_pair("state", &state)
         .append_pair(
             "scope",
-            "user-read-currently-playing user-library-read user-library-modify",
+            "user-read-currently-playing user-read-playback-state user-library-read user-library-modify",
         );
     let address = url.to_string();
     send(
@@ -614,72 +620,6 @@ fn request(auth: &Auth, method: &str, url: &str) -> Result<ureq::Response, ApiEr
         }
     })
 }
-type SavedCache = Option<(String, bool, Instant)>;
-fn current(
-    auth: &Auth,
-    cache: &mut SavedCache,
-    expected: &(String, String),
-) -> Result<(String, Vec<String>, Option<String>, Option<bool>), ApiError> {
-    let response = request(
-        auth,
-        "GET",
-        "https://api.spotify.com/v1/me/player/currently-playing",
-    )?;
-    if response.status() == 204 {
-        return Ok(("Нет активного трека".into(), Vec::new(), None, None));
-    }
-    let json: serde_json::Value = response.into_json().map_err(|_| ApiError {
-        message: "Spotify: неверный ответ".into(),
-        status: None,
-        retry_after: None,
-    })?;
-    let item = &json["item"];
-    let title = item["name"]
-        .as_str()
-        .unwrap_or("Нет активного трека")
-        .to_owned();
-    let artists: Vec<String> = item["artists"]
-        .as_array()
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(|artist| artist["name"].as_str())
-                .map(str::to_owned)
-                .collect()
-        })
-        .unwrap_or_default();
-    if !track_matches_identity(expected, &title, &artists) {
-        return Ok((title, artists, None, None));
-    }
-    let uri = item["uri"]
-        .as_str()
-        .filter(|v| v.starts_with("spotify:track:"))
-        .map(str::to_owned);
-    let saved = if let Some(uri) = &uri {
-        if let Some((cached_uri, value, checked)) = cache.as_ref() {
-            if cached_uri == uri && checked.elapsed() < Duration::from_secs(60) {
-                return Ok((title, artists, Some(uri.clone()), Some(*value)));
-            }
-        }
-        let mut url = Url::parse("https://api.spotify.com/v1/me/library/contains").unwrap();
-        url.query_pairs_mut().append_pair("uris", uri);
-        let response = request(auth, "GET", url.as_str())?;
-        let value = response
-            .into_json::<Vec<bool>>()
-            .ok()
-            .and_then(|v| v.first().copied())
-            .ok_or_else(|| ApiError {
-                message: "Spotify: неверный ответ медиатеки".into(),
-                status: None,
-                retry_after: None,
-            })?;
-        *cache = Some((uri.clone(), value, Instant::now()));
-        Some(value)
-    } else {
-        None
-    };
-    Ok((title, artists, uri, saved))
-}
 fn authenticated_request(
     auth: &mut Auth,
     method: &str,
@@ -727,23 +667,37 @@ fn save_cooldown(deadline: u64) {
         diagnostic("failed to persist Spotify retry deadline");
     }
 }
-fn track_matches_identity(identity: &(String, String), title: &str, artists: &[String]) -> bool {
-    identity.0.trim().eq_ignore_ascii_case(title.trim())
-        && artists.iter().any(|artist| {
-            !artist.trim().is_empty()
-                && identity
-                    .1
-                    .to_lowercase()
-                    .contains(&artist.trim().to_lowercase())
-        })
+pub(super) fn track_matches_identity(identity: (&str, &str), title: &str, artists: &[String]) -> bool {
+    if !identity.0.trim().eq_ignore_ascii_case(title.trim()) {
+        return false;
+    }
+    let displayed_artist = identity.1.to_lowercase();
+    artists.iter().any(|artist| {
+        !artist.trim().is_empty() && displayed_artist.contains(&artist.trim().to_lowercase())
+    })
 }
 fn permitted_poll_at(deadline: u64) -> Instant {
     Instant::now() + Duration::from_secs(deadline.saturating_sub(now_epoch()).min(604800))
 }
-pub fn start(proxy: winit::event_loop::EventLoopProxy<()>) -> (Receiver<State>, Sender<Action>) {
+fn retry_delay(error: &ApiError, rate_failures: &mut u32, cooldown: &mut u64) -> Duration {
+    if error.status != Some(429) {
+        return Duration::from_secs(30);
+    }
+    *rate_failures = rate_failures.saturating_add(1);
+    let backoff = Duration::from_secs(30 * (1u64 << rate_failures.saturating_sub(1).min(7)));
+    let delay = error.retry_after.unwrap_or(Duration::ZERO).max(backoff);
+    *cooldown = now_epoch().saturating_add(delay.as_secs());
+    save_cooldown(*cooldown);
+    delay
+}
+
+pub fn start(proxy: winit::event_loop::EventLoopProxy<()>) -> (Receiver<State>, Sender<Action>, Receiver<Option<Upcoming>>) {
     let (tx, rx) = mpsc::channel();
     let (commands, inputs) = mpsc::channel();
+    let (queue_tx, queue_rx) = mpsc::channel();
+    let queue_jobs = preload_queue(proxy.clone(), queue_tx);
     thread::spawn(move || {
+        let mut playback = playback::Client::default();
         let mut auth = load_refresh_token().map(|refresh| Auth {
             access: String::new(),
             refresh: Some(refresh),
@@ -761,18 +715,27 @@ pub fn start(proxy: winit::event_loop::EventLoopProxy<()>) -> (Receiver<State>, 
         };
         send(&proxy, &tx, snapshot.clone());
         let mut next_poll: Option<Instant> = None;
+        let mut next_queue_refresh: Option<Instant> = None;
+        let mut playing = false;
         let mut cooldown = load_cooldown();
         let mut rate_failures = 0u32;
-        let mut saved_cache: SavedCache = None;
+        let mut saved_cache: playback::SavedCache = None;
         let mut identity: Option<(String, String)> = None;
         let mut stale_retries = 0u8;
         loop {
-            let wait = next_poll
+            let wait = next_poll.into_iter().chain(next_queue_refresh).min()
                 .map(|deadline| deadline.saturating_duration_since(Instant::now()))
                 .unwrap_or(Duration::from_secs(3600));
             match inputs.recv_timeout(wait) {
-                Ok(Action::TrackChanged(track)) => {
+                Ok(Action::PlaybackObserved { track, playing: is_playing }) => {
+                    if playing != is_playing {
+                        playing = is_playing;
+                        next_queue_refresh = playback.next_queue_refresh(
+                            Instant::now(), playing && auth.is_some() && track.is_some(), permitted_poll_at(cooldown),
+                        );
+                    }
                     if identity != track {
+                        next_queue_refresh = None;
                         identity = track;
                         stale_retries = 0;
                         if auth.is_some() {
@@ -787,7 +750,9 @@ pub fn start(proxy: winit::event_loop::EventLoopProxy<()>) -> (Receiver<State>, 
                                 }
                             };
                             send(&proxy, &tx, snapshot.clone());
-                            next_poll = identity.as_ref().map(|_| permitted_poll_at(cooldown));
+                            next_poll = identity.as_ref().map(|_| {
+                                permitted_poll_at(cooldown).max(Instant::now() + Duration::from_millis(250))
+                            });
                         }
                     }
                 }
@@ -799,6 +764,7 @@ pub fn start(proxy: winit::event_loop::EventLoopProxy<()>) -> (Receiver<State>, 
                         Ok(value) => {
                             persist_auth(&value);
                             auth = Some(value);
+                            playback = playback::Client::default();
                             snapshot = State::Ready {
                                 title: String::new(),
                                 artists: Vec::new(),
@@ -815,10 +781,12 @@ pub fn start(proxy: winit::event_loop::EventLoopProxy<()>) -> (Receiver<State>, 
                     }
                 }
                 Ok(Action::Disconnect) => {
+                    let _ = queue_jobs.send(None);
                     auth = None;
                     remove_refresh_token();
                     saved_cache = None;
                     next_poll = None;
+                    next_queue_refresh = None;
                     snapshot = State::Disconnected;
                     send(&proxy, &tx, snapshot.clone());
                 }
@@ -849,6 +817,9 @@ pub fn start(proxy: winit::event_loop::EventLoopProxy<()>) -> (Receiver<State>, 
                                             .max(Duration::from_secs(30));
                                         cooldown = now_epoch().saturating_add(delay.as_secs());
                                         save_cooldown(cooldown);
+                                        next_queue_refresh = playback.next_queue_refresh(
+                                            Instant::now(), playing && identity.is_some(), permitted_poll_at(cooldown),
+                                        );
                                     }
                                     next_poll = identity
                                         .as_ref()
@@ -868,61 +839,24 @@ pub fn start(proxy: winit::event_loop::EventLoopProxy<()>) -> (Receiver<State>, 
                 && next_poll.is_some_and(|deadline| Instant::now() >= deadline)
             {
                 next_poll = None;
-                let token = auth.as_mut().unwrap();
-                let result = match refresh(token) {
-                    Ok(()) => match current(token, &mut saved_cache, identity.as_ref().unwrap()) {
-                        Err(error) if error.status == Some(401) => {
-                            token.expires = Instant::now();
-                            refresh(token)
-                                .map_err(|message| ApiError {
-                                    message,
-                                    status: None,
-                                    retry_after: None,
-                                })
-                                .and_then(|_| {
-                                    current(token, &mut saved_cache, identity.as_ref().unwrap())
-                                })
-                        }
-                        other => other,
-                    },
-                    Err(message) => Err(ApiError {
-                        message,
-                        status: None,
-                        retry_after: None,
-                    }),
-                };
+                let expected = identity.as_ref().unwrap();
+                let result = playback.current(auth.as_mut().unwrap(), &mut saved_cache,
+                    (&expected.0, &expected.1), &queue_jobs);
                 let next = match result {
-                    Ok((title, artists, uri, saved)) => {
+                    Ok((state, matched)) => {
                         rate_failures = 0;
-                        if !track_matches_identity(identity.as_ref().unwrap(), &title, &artists)
-                            && stale_retries < 3
-                        {
+                        if !matched && stale_retries < 3 {
                             stale_retries += 1;
                             next_poll = Some(Instant::now() + Duration::from_secs(3));
                         }
-                        State::Ready {
-                            title,
-                            artists,
-                            uri,
-                            saved,
-                        }
+                        state
                     }
                     Err(error) => {
-                        let delay = if error.status == Some(429) {
-                            rate_failures = rate_failures.saturating_add(1);
-                            let backoff = Duration::from_secs(
-                                30 * (1u64 << rate_failures.saturating_sub(1).min(7)),
-                            );
-                            let delay = error.retry_after.unwrap_or(Duration::ZERO).max(backoff);
-                            cooldown = now_epoch().saturating_add(delay.as_secs());
-                            save_cooldown(cooldown);
-                            delay
-                        } else {
-                            Duration::from_secs(30)
-                        };
+                        let delay = retry_delay(&error, &mut rate_failures, &mut cooldown);
                         diagnostic(&format!("Spotify next attempt in {}s", delay.as_secs()));
                         if error.message == "Spotify: требуется повторный вход"
                         {
+                            let _ = queue_jobs.send(None);
                             auth = None;
                             remove_refresh_token();
                             State::Error(error.message)
@@ -936,28 +870,55 @@ pub fn start(proxy: winit::event_loop::EventLoopProxy<()>) -> (Receiver<State>, 
                     snapshot = next;
                     send(&proxy, &tx, snapshot.clone());
                 }
+                next_queue_refresh = playback.next_queue_refresh(
+                    Instant::now(), playing && auth.is_some() && identity.is_some(), permitted_poll_at(cooldown),
+                );
+            } else if next_queue_refresh.is_some_and(|deadline| Instant::now() >= deadline) {
+                if let (Some(token), Some(expected)) = (auth.as_mut(), identity.as_ref()) {
+                    match playback.refresh_queue(token, (&expected.0, &expected.1)) {
+                        Ok(queue) => {
+                            rate_failures = 0;
+                            if let Some(queue) = queue {
+                                let _ = queue_jobs.send(Some(queue));
+                            }
+                        }
+                        Err(error) => {
+                            retry_delay(&error, &mut rate_failures, &mut cooldown);
+                            if error.message == "Spotify: требуется повторный вход" {
+                                let _ = queue_jobs.send(None);
+                                auth = None;
+                                remove_refresh_token();
+                                snapshot = State::Error(error.message);
+                                send(&proxy, &tx, snapshot.clone());
+                            }
+                        }
+                    }
+                }
+                next_queue_refresh = playback.next_queue_refresh(
+                    Instant::now(), playing && auth.is_some() && identity.is_some(), permitted_poll_at(cooldown),
+                );
             }
         }
     });
-    (rx, commands)
+    (rx, commands, queue_rx)
 }
 #[cfg(test)]
 mod diagnostic_tests {
     #[test]
     fn track_identity_guards_library_lookup() {
-        let identity = ("Song".into(), "Artist, Guest".into());
+        let identity = ("Song", "Artist, Guest");
         assert!(super::track_matches_identity(
-            &identity,
+            identity,
             "song",
             &["Artist".into()]
         ));
         assert!(!super::track_matches_identity(
-            &identity,
+            identity,
             "different",
             &["Artist".into()]
         ));
         assert!(!super::track_matches_identity(
-            &identity,
+            identity,
             "song",
             &["Other".into()]
         ));

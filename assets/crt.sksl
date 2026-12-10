@@ -1,0 +1,49 @@
+// Broken white sync trace assembled from offset video lines.
+uniform float4 frame;
+uniform float4 audio;
+uniform float2 size;
+uniform float4 coverColor;
+
+float hash(float2 p) {
+    float3 q = fract(p.xyx * 0.10731);
+    q += dot(q, q.yzx + 31.32);
+    return fract((q.x + q.y) * q.z);
+}
+
+half4 main(float2 uv) {
+    float phase = frame.x;
+    float kick = frame.y;
+    float rows = max(8.0, size.y / 1.65);
+    float row = floor(uv.y * rows);
+    float y = (row + 0.5) / rows;
+    float jitter = hash(float2(row, 2.0)) - 0.5;
+    float mainTrace = 0.47 + 0.075 * sin(phase)
+        + (0.042 + 0.10 * audio.y) * sin(y * 10.0 + phase)
+        + (0.025 + 0.050 * kick) * sin(y * 35.0 - phase)
+        + jitter * (0.024 + 0.086 * kick);
+    float width = 0.019 + 0.017 * audio.x + 0.031 * kick + 0.023 * abs(jitter);
+    float dx = (uv.x - mainTrace) / width;
+    float spot = 0.36 + 0.64 * smoothstep(0.13, 0.72, sin(4.2 * y + phase + 0.9));
+    float core = exp2(-dx * dx * 1.8) * spot;
+    float bloom = exp2(-dx * dx * 0.32) * spot;
+    float ghosts = exp2(-abs(uv.x - mainTrace + 0.15 + jitter * 0.12) * 43.0)
+        * smoothstep(0.30, 0.49, jitter) * (0.10 + 0.32 * frame.z);
+    float scan = mix(0.59, 1.0, smoothstep(0.0, 0.66, 1.0 - abs(fract(uv.y * rows) * 2.0 - 1.0)));
+    float shade = 0.94 - 0.34 * (1.0 - smoothstep(0.02, 0.28, abs(uv.x - 0.37)));
+    shade *= 1.0 - 0.65 * smoothstep(0.53, 0.68, uv.x);
+    float3 phosphor = mix(float3(0.95, 0.975, 1.0), coverColor.rgb, coverColor.a * 0.88);
+    float3 glow = mix(float3(0.34, 0.50, 0.65), coverColor.rgb * 0.66, coverColor.a);
+    float3 signal = phosphor * core * (0.59 + 0.57 * kick)
+        + glow * (bloom * 0.17 + ghosts);
+    if (audio.w > 0.5) {
+        float offset = 0.34 + 0.35 * audio.z;
+        float red = exp2(-pow(abs(dx - offset), 2.0) * 2.5);
+        float blue = exp2(-pow(abs(dx + offset), 2.0) * 2.5);
+        float3 fringe = float3(0.88, 0.21, 0.09) * red + float3(0.09, 0.37, 0.92) * blue;
+        fringe = mix(fringe, coverColor.rgb * (0.77 * red + 0.51 * blue), coverColor.a);
+        signal += fringe * spot * (0.035 + 0.17 * audio.z);
+    }
+    float grille = 0.88 + 0.12 * cos(uv.x * size.x * 2.094395);
+    float3 color = float3(0.014, 0.017, 0.022) * grille + signal * scan * shade;
+    return half4(half3(clamp(color, 0.0, 1.0) * frame.w), half(frame.w));
+}

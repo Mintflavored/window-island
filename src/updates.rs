@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     env, fs,
-    io::{self, Read, Write},
+    io::{self, Read, Seek, Write},
     path::{Path, PathBuf},
     process::Command,
     sync::mpsc,
@@ -15,7 +15,7 @@ use winit::event_loop::EventLoopProxy;
 const REPO: &str = "Mintflavored/window-island";
 const MAX_INSTALLER: u64 = 512 * 1024 * 1024;
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub(super) struct Release {
     pub version: String,
     pub notes: Vec<String>,
@@ -26,12 +26,17 @@ pub(super) struct Release {
 impl Release {
     pub fn preview() -> Self {
         Self {
-            version: "0.3.1".into(),
-            notes: vec![
-                "Тестовый прогон обновления.".into(),
-                "Повтор экрана iPhone быстрее готов к подключению.".into(),
-                "Кнопки быстрого доступа выровнены по краям.".into(),
-            ],
+            version: env!("CARGO_PKG_VERSION").into(),
+            notes: include_str!("../CHANGELOG.md")
+                .split("\n## ")
+                .skip(1)
+                .filter_map(|section| {
+                    section
+                        .split_once('\n')
+                        .map(|(_, body)| release_notes(body))
+                })
+                .find(|notes| !notes.is_empty())
+                .unwrap_or_default(),
             size: 0,
             sha256: String::new(),
         }
@@ -95,21 +100,63 @@ fn newer(version: &str, installed: &str) -> bool {
 }
 
 fn release_notes(markdown: &str) -> Vec<String> {
-    markdown
-        .lines()
-        .filter_map(|line| {
-            let line = line.trim().trim_start_matches('#').trim();
-            if line.is_empty() || line == "---" || line.starts_with("<!") {
-                return None;
+    let mut notes = Vec::new();
+    let mut heading = None;
+    let mut fenced = false;
+    let mut comment = false;
+    for raw in markdown.lines() {
+        let line = raw.trim();
+        if comment || line.starts_with("<!--") {
+            comment = !line.contains("-->");
+            continue;
+        }
+        if line.starts_with("\x60\x60\x60") || line.starts_with("~~~") {
+            fenced = !fenced;
+            continue;
+        }
+        if fenced || line.is_empty() || line == "---" || line.starts_with("**Full Changelog**") {
+            continue;
+        }
+        if line.starts_with('#') {
+            let title = line.trim_start_matches('#').trim();
+            // The panel already names the release. Preserve the section headings.
+            heading = (!title.is_empty()
+                && !matches!(
+                    title,
+                    "Что нового" | "Изменения" | "В разработке" | "Changelog"
+                )
+                && !title.starts_with("Window Island")
+                && version_parts(title.trim_start_matches('v')).is_none())
+            .then(|| clean_note(title));
+            continue;
+        }
+        let item = line.strip_prefix("- ").or_else(|| line.strip_prefix("* "));
+        let text = clean_note(item.unwrap_or(line));
+        if text.is_empty() {
+            continue;
+        }
+        if let Some(title) = heading.take().filter(|title| !title.is_empty()) {
+            if notes.len() + 2 > 48 {
+                break;
             }
-            Some(
-                line.chars()
-                    .filter(|ch| !ch.is_control() && *ch != '\u{60}' && *ch != '*')
-                    .take(240)
-                    .collect(),
-            )
-        })
-        .take(48)
+            notes.push(format!("## {title}"));
+        }
+        notes.push(if item.is_some() {
+            format!("- {text}")
+        } else {
+            text
+        });
+        if notes.len() >= 48 {
+            break;
+        }
+    }
+    notes
+}
+
+fn clean_note(text: &str) -> String {
+    text.chars()
+        .filter(|ch| !ch.is_control() && *ch != '\u{60}' && *ch != '*')
+        .take(240)
         .collect()
 }
 
@@ -142,6 +189,7 @@ fn parse_release(raw: GitHubRelease, installed: &str) -> Option<Release> {
 pub(super) enum Message {
     Available(Release),
     Progress(u8),
+    Retrying,
     Prepared(String),
     Failed(&'static str),
 }
@@ -167,7 +215,11 @@ impl Service {
             loop {
                 match requests.recv_timeout(next.saturating_duration_since(Instant::now())) {
                     Ok(release) => {
-                        match prepare(release, |percent| publish(Message::Progress(percent))) {
+                        match prepare(
+                            release,
+                            |percent| publish(Message::Progress(percent)),
+                            || publish(Message::Retrying),
+                        ) {
                             Ok(id) => publish(Message::Prepared(id)),
                             Err(error) => publish(Message::Failed(error)),
                         }
@@ -177,15 +229,15 @@ impl Service {
                         next = Instant::now()
                             + match check_release() {
                                 Ok(release) => {
-                                    if let Some(release) = release
-                                        .filter(|item| announced.as_ref() != Some(&item.version))
+                                    if let Some(release) =
+                                        release.filter(|item| announced.as_ref() != Some(item))
                                     {
-                                        announced = Some(release.version.clone());
+                                        announced = Some(release.clone());
                                         publish(Message::Available(release));
                                     }
-                                    Duration::from_secs(3 * 60 * 60)
+                                    Duration::from_secs(30 * 60)
                                 }
-                                Err(_) => Duration::from_secs(15 * 60),
+                                Err(_) => Duration::from_secs(5 * 60),
                             };
                     }
                 }
@@ -246,13 +298,22 @@ fn trusted_download(url: &Url) -> bool {
 }
 
 fn request_download(agent: &ureq::Agent, url: &Url) -> Result<ureq::Response, &'static str> {
-    let request = || agent.get(url.as_str()).set("User-Agent", "Window-Island-Updater").call();
+    let request = || {
+        agent
+            .get(url.as_str())
+            .set("User-Agent", "Window-Island-Updater")
+            .call()
+    };
     let mut result = request();
     for delay in [250, 750] {
         let retry = match &result {
-            Err(ureq::Error::Transport(error)) => matches!(error.kind(),
-                ureq::ErrorKind::ConnectionFailed | ureq::ErrorKind::Dns
-                    | ureq::ErrorKind::Io | ureq::ErrorKind::BadStatus),
+            Err(ureq::Error::Transport(error)) => matches!(
+                error.kind(),
+                ureq::ErrorKind::ConnectionFailed
+                    | ureq::ErrorKind::Dns
+                    | ureq::ErrorKind::Io
+                    | ureq::ErrorKind::BadStatus
+            ),
             Err(ureq::Error::Status(status, _)) => matches!(status, 408 | 500 | 502 | 503 | 504),
             Ok(_) => false,
         };
@@ -269,7 +330,10 @@ fn request_download(agent: &ureq::Agent, url: &Url) -> Result<ureq::Response, &'
         };
         // Log the host and failure class without the signed query in CDN redirects.
         super::log_island_exit(
-            &format!("update download from {} failed: {detail}", url.host_str().unwrap_or_default()),
+            &format!(
+                "update download from {} failed: {detail}",
+                url.host_str().unwrap_or_default()
+            ),
             None,
         );
         "Не удалось скачать обновление"
@@ -317,7 +381,69 @@ struct Plan {
     release: Release,
 }
 
-fn prepare(release: Release, mut progress: impl FnMut(u8)) -> Result<String, &'static str> {
+#[derive(Debug, PartialEq, Eq)]
+enum TransferError {
+    Interrupted,
+    Size,
+    Digest,
+    Write,
+}
+
+impl TransferError {
+    fn message(self) -> &'static str {
+        match self {
+            Self::Interrupted => "Скачивание прервалось",
+            Self::Size => "Размер обновления не совпал",
+            Self::Digest => "Проверка обновления не прошла",
+            Self::Write => "Не удалось записать обновление",
+        }
+    }
+}
+
+fn stream_installer(
+    mut body: impl Read,
+    mut file: impl Write,
+    release: &Release,
+    mut progress: impl FnMut(u8),
+) -> Result<(), TransferError> {
+    let mut total = 0;
+    let mut hash = Sha256::new();
+    let mut buffer = vec![0; 64 * 1024];
+    let mut last = 0;
+    loop {
+        let read = body
+            .read(&mut buffer)
+            .map_err(|_| TransferError::Interrupted)?;
+        if read == 0 {
+            break;
+        }
+        total += read as u64;
+        if total > release.size {
+            return Err(TransferError::Size);
+        }
+        file.write_all(&buffer[..read])
+            .map_err(|_| TransferError::Write)?;
+        hash.update(&buffer[..read]);
+        let current = (total * 100 / release.size).min(99) as u8;
+        if last != current {
+            progress(current);
+            last = current;
+        }
+    }
+    if total < release.size {
+        return Err(TransferError::Interrupted);
+    }
+    if format!("{:x}", hash.finalize()) != release.sha256 {
+        return Err(TransferError::Digest);
+    }
+    Ok(())
+}
+
+fn prepare(
+    release: Release,
+    mut progress: impl FnMut(u8),
+    mut retrying: impl FnMut(),
+) -> Result<String, &'static str> {
     let fail = "Не удалось подготовить обновление";
     let executable = env::current_exe().map_err(|_| fail)?;
     let mut random = [0; 12];
@@ -330,38 +456,24 @@ fn prepare(release: Release, mut progress: impl FnMut(u8)) -> Result<String, &'s
     fs::create_dir_all(folder.parent().ok_or(fail)?).map_err(|_| fail)?;
     fs::create_dir(&folder).map_err(|_| fail)?;
     let result = (|| {
+        let path = folder.join("setup.exe");
         let mut file = fs::OpenOptions::new()
             .create_new(true)
             .write(true)
-            .open(folder.join("setup.exe"))
+            .open(&path)
             .map_err(|_| fail)?;
-        let mut body = download_response(&release)?.into_reader();
-        let limit = release.size;
-        let mut total = 0;
-        let mut hash = Sha256::new();
-        let mut buffer = vec![0; 64 * 1024];
-        let mut last = 0;
-        loop {
-            let read = body
-                .read(&mut buffer)
-                .map_err(|_| "Скачивание прервалось")?;
-            if read == 0 {
-                break;
+        for attempt in 0..3 {
+            file.set_len(0).map_err(|_| fail)?;
+            file.rewind().map_err(|_| fail)?;
+            let response = download_response(&release)?;
+            match stream_installer(response.into_reader(), &mut file, &release, &mut progress) {
+                Ok(()) => break,
+                Err(TransferError::Interrupted) if attempt < 2 => {
+                    retrying();
+                    thread::sleep(Duration::from_millis(500 * (attempt + 1)));
+                }
+                Err(error) => return Err(error.message()),
             }
-            total += read as u64;
-            if total > limit {
-                return Err("Размер обновления не совпал");
-            }
-            file.write_all(&buffer[..read]).map_err(|_| fail)?;
-            hash.update(&buffer[..read]);
-            let current = (total * 100 / limit).min(99) as u8;
-            if last != current {
-                progress(current);
-                last = current;
-            }
-        }
-        if total != limit || format!("{:x}", hash.finalize()) != release.sha256 {
-            return Err("Проверка обновления не прошла");
         }
         file.sync_all().map_err(|_| fail)?;
         let plan = serde_json::to_vec(&Plan {
@@ -573,12 +685,63 @@ mod tests {
         let release = release_from_response(response, "0.0.0")
             .unwrap()
             .expect("published installer");
-        let id = prepare(release.clone(), |_| {}).expect("prepare official installer");
+        let id = prepare(release.clone(), |_| {}, || {}).expect("prepare official installer");
         let folder = stage(&id).unwrap();
         let verified = verify_installer(&folder.join("setup.exe"), &release);
         discard(&folder);
         assert!(verified.is_ok());
         eprintln!("Verified {} ({} bytes)", release.asset_name(), release.size);
+    }
+
+    #[test]
+    fn keeps_changelog_structure_and_ignores_release_boilerplate() {
+        let markdown = "# Window Island 1.2.3\n### Новое\n- **Новый** режим\n\
+                        ### Пустой раздел\n### Исправления\n* Исправлен таймер\n\
+                        <!-- комментарий\nскрытая строка\n-->\n\
+                        ```text\nкоманда\n```\n**Full Changelog**: https://example.com";
+        assert_eq!(
+            release_notes(markdown),
+            [
+                "## Новое",
+                "- Новый режим",
+                "## Исправления",
+                "- Исправлен таймер"
+            ]
+        );
+        assert_eq!(
+            release_notes("## Что нового\n- Прошлый релиз"),
+            ["- Прошлый релиз"]
+        );
+    }
+
+    #[test]
+    fn identifies_interrupted_and_invalid_installer_downloads() {
+        let bytes = b"example";
+        let mut release = parse_release(fixture(), "0.9.9").unwrap();
+        release.size = bytes.len() as u64;
+        release.sha256 = format!("{:x}", Sha256::digest(bytes));
+        let mut received = Vec::new();
+        let mut progress = Vec::new();
+        assert_eq!(
+            stream_installer(&bytes[..3], &mut received, &release, |_| {}),
+            Err(TransferError::Interrupted)
+        );
+        received.clear();
+        assert_eq!(
+            stream_installer(&bytes[..], &mut received, &release, |value| progress
+                .push(value)),
+            Ok(())
+        );
+        assert_eq!(received, bytes);
+        assert_eq!(progress, [99]);
+        assert_eq!(
+            stream_installer(&b"corrupt"[..], io::sink(), &release, |_| {}),
+            Err(TransferError::Digest)
+        );
+        assert_eq!(
+            stream_installer(&b"oversize"[..], io::sink(), &release, |_| {}),
+            Err(TransferError::Size)
+        );
     }
 
     #[test]

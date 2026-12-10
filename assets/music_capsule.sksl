@@ -1,0 +1,135 @@
+// Shared capsule renderer for the three cover-colored music modes.
+uniform float4 frame;    // phase, pulse, opacity, draw background
+uniform float4 audio;    // bass, mids, highs, intensity
+uniform float4 geometry;   // width, height, corner radius, style
+uniform float4 ground;   // cover background, detail weight
+uniform float4 first;    // first glow
+uniform float4 second;   // second glow
+uniform float4 detail;   // optional third glow
+uniform float4 inkA;     // first effect highlight
+uniform float4 inkB;     // second effect highlight
+uniform float4 beatA;    // age / lifetime, strength, bass, mids
+uniform float4 beatB;
+
+const float TAU = 6.2831853;
+const float PI = 3.14159265;
+
+float4 layer(float4 under, float3 luma, float opacity) {
+    float a = clamp(opacity, 0.0, 1.0);
+    return float4(under.rgb * (1.0 - a) + luma * a, under.a * (1.0 - a) + a);
+}
+
+float halo(float2 uv, float2 center, float2 axes) {
+    float d = length((uv - center) / axes);
+    float i = mix(1.0, 0.62, clamp(d / 0.38, 0.0, 1.0));
+    i -= 0.47 * clamp((d - 0.38) / 0.34, 0.0, 1.0);
+    return i - 0.15 * clamp((d - 0.72) / 0.28, 0.0, 1.0);
+}
+
+float3 cover(float2 uv, float s, float c, float phase) {
+    float stretch = 1.0 + 0.26 * audio.w + 0.13 * audio.x;
+    float depth = stretch + 0.20 * frame.y;
+    float fade = 1.0 - 0.11 * ground.w;
+    float gain = 1.0 + 0.32 * audio.w + (0.12 + 0.22 * audio.w) * frame.y
+        + 0.11 * audio.x + 0.16 * audio.z;
+    float2 a = float2(0.14 + 0.16 * s, 0.18 + 0.31 * cos(2.0 * phase + 0.6));
+    float2 b = float2(0.91 - 0.13 * cos(phase + 0.8), 0.78 - 0.28 * sin(2.0 * phase));
+    a += audio.y * float2(0.05 * sin(phase + a.x), 0.08 * cos(phase + a.y));
+    b += audio.y * float2(0.05 * sin(phase + b.x), 0.08 * cos(phase + b.y));
+    float3 col = mix(ground.rgb, first.rgb, min(0.88, 0.70 * gain)
+        * halo(uv, a, float2(0.73 * stretch * fade, 1.03 * depth)));
+    col = mix(col, second.rgb, min(0.88, 0.58 * gain)
+        * halo(uv, b, float2(0.65 * stretch * fade, 1.08 * depth)));
+    if (ground.w > 0.001) {
+        float2 center = float2(0.51 + 0.055 * sin(phase + 0.4), 0.30 + 0.085 * (c*c - s*s));
+        col = mix(col, detail.rgb, ground.w * (0.69 + 0.12 * frame.y + 0.08 * audio.z)
+            * halo(uv, center, float2(0.23 + 0.04 * audio.y, 0.88)));
+    }
+    for (int i = 0; i < 2; ++i) {
+        float4 beat = i == 0 ? beatA : beatB;
+        if (beat.y > 0.001) {
+            float t = beat.x;
+            float spread = t * (2.0 - t);
+            float x = 0.07 + 0.80 * spread;
+            if (i == 1) { x = 1.0 - x; }
+            float fadeOut = (1.0 - t) * (1.0 - t) * (1.0 - t);
+            float a = beat.y * smoothstep(0.0, 0.11, t) * fadeOut * (0.72 + 0.45 * audio.w);
+            col = mix(col, i == 0 ? first.rgb : second.rgb, a * halo(uv,
+                float2(x, 0.75 - 0.23 * spread), float2(0.19 + (0.27 + 0.18 * audio.w) * spread,
+                    0.42 + (0.47 + 0.25 * audio.w) * spread)));
+        }
+    }
+    return col;
+}
+
+float bump(float u, float4 beat, float direction) {
+    float travel = -0.07 + 1.14 * beat.x;
+    float center = direction > 0.0 ? travel : 1.0 - travel;
+    float d = (u - center) / (0.18 + 0.10 * audio.x);
+    float a = max(0.0, 1.0 - d * d);
+    return a * a * beat.y * smoothstep(0.0, 0.15, beat.x)
+        * (1.0 - smoothstep(0.42, 0.97, beat.x)) * (17.0 + 9.0 * beat.z);
+}
+
+float4 waves(float4 dst, float2 uv, float phase) {
+    float height = min(104.0, geometry.y);
+    float pos = (1.0 - uv.y) * geometry.y;
+    if (pos > height) { return dst; }
+    float theta = uv.x * TAU;
+    for (int i = 0; i < 3; ++i) {
+        float order = float(i);
+        float drift = i == 1 ? -1.0 : 1.0;
+        float freq = i == 0 ? 1.0 : (i == 1 ? 1.55 : 1.20);
+        float center = height * (0.53 - 0.125 * order);
+        float twist = (0.14 + 0.36 * audio.y) * sin(2.0 * theta - drift * phase);
+        float amp = min(0.12 * height, 2.1 + (4.0 + 1.2 * order) * audio.x + 4.8 * audio.y);
+        center -= amp * (sin(freq * theta + drift * phase + 1.4 * order + twist)
+            + (0.13 + 0.23 * audio.y) * cos((freq + 1.3) * theta - 2.0 * drift * phase));
+        float expansion = (2.6 + 4.5 * audio.x + 14.0 * frame.y + 3.5 * audio.y
+            + (0.55 + 0.12 * order) * (bump(uv.x, beatA, drift) + bump(uv.x, beatB, -drift)))
+            * (0.20 + 0.80 * sin(PI * uv.x));
+        float room = max(0.2, min(center, geometry.y - center) - 0.8);
+        float thick = expansion * room / (expansion + room);
+        float y = pos - center;
+        float mask = 1.0 - smoothstep(max(0.0, thick - 0.65), thick + 0.65, abs(y));
+        float skin = 1.0 - smoothstep(0.10, 0.96 + audio.z * 0.52, abs(abs(y) - thick));
+        float fold = thick * (0.40 - 0.31 * sin(phase + order) - 0.24 * sin(uv.x * 10.0 - phase));
+        float sheen = 1.0 - smoothstep(0.04, 0.80 + 0.81 * audio.z + 0.42 * frame.y, abs(y - fold));
+        float fill = mask * (0.14 + 0.18 * (0.5 + 0.5 * y / max(thick, 0.5)));
+        float fade = smoothstep(0.0, 0.20, uv.x) * (1.0 - smoothstep(0.44, 0.71, uv.x));
+        float3 ink = mix(inkA.rgb, inkB.rgb,
+            clamp(uv.x + (i == 1 ? 0.22 : -0.08), 0.0, 1.0));
+        dst = layer(dst, ink, fade * (0.53 + 0.18 * order)
+            * (fill + skin * 0.15 + sheen * (0.11 + 0.23 * audio.z + 0.11 * frame.y)));
+    }
+    return dst;
+}
+
+float4 stage(float4 dst, float2 uv, float phase) {
+    for (int i = 0; i < 2; ++i) {
+        float side = i == 0 ? -1.0 : 1.0;
+        float origin = 0.5 + side * 0.23;
+        float sweep = phase + 0.8 * side;
+        float aim = -side * (14.0 + (21.0 + 29.0 * audio.y) * sin(sweep) + 8.0 * cos(2.0 * sweep - 0.3));
+        float reflection = origin + clamp(aim / 110.0, -0.15, 0.15);
+        float3 accent = i == 0 ? inkA.rgb : inkB.rgb;
+        dst = layer(dst, accent, (0.18 + 0.21 * frame.y + 0.17 * audio.x)
+            * halo(uv, float2(reflection, 1.02), float2(0.23 + 0.14 * audio.x, 0.60)));
+        dst = layer(dst, mix(accent, float3(0.96), 0.37 + 0.38 * audio.z),
+            (0.18 + 0.24 * frame.y + 0.24 * audio.z)
+            * halo(uv, float2(origin, 0.98), float2(0.042 + 0.047 * audio.y, 0.38 + 0.25 * frame.y)));
+    }
+    return dst;
+}
+
+half4 main(float2 p) {
+    float2 uv = p / geometry.xy;
+    float phase = frame.x * TAU;
+    float4 color = float4(0.0);
+    if (frame.w > 0.5) {
+        color = float4(cover(uv, sin(phase), cos(phase), phase), 1.0);
+    }
+    if (geometry.w == 4.0) { color = waves(color, uv, phase); }
+    else if (geometry.w == 5.0) { color = stage(color, uv, phase); }
+    return half4(color * frame.z);
+}

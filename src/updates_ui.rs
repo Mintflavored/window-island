@@ -14,6 +14,7 @@ enum Phase {
     Idle,
     Available,
     Downloading(u8),
+    Retrying,
     Restarting(Option<String>, Instant),
     Installed,
     Failed(&'static str),
@@ -23,6 +24,7 @@ enum Phase {
 pub(super) struct UpdateUi {
     pub service: Option<updates::Service>,
     release: Option<updates::Release>,
+    pending_release: Option<updates::Release>,
     phase: Phase,
     intro: Option<Instant>,
     preview_since: Option<Instant>,
@@ -56,6 +58,12 @@ impl Compact {
     pub fn card_height(self) -> f32 {
         (FOOTER * self.visibility - 8.0).clamp(0.0, 40.0)
     }
+}
+
+struct NoteLine {
+    text: String,
+    inset: f32,
+    heading: bool,
 }
 
 impl UpdateUi {
@@ -113,34 +121,42 @@ impl UpdateUi {
     }
 
     pub fn poll(&mut self, now: Instant) {
-        let Some(service) = &self.service else {
-            return;
-        };
+        let Some(service) = &self.service else { return };
         while let Ok(message) = service.events.try_recv() {
             match message {
-                updates::Message::Available(release)
-                    if !matches!(
-                        self.phase,
-                        Phase::Downloading(_) | Phase::Restarting(..) | Phase::Installed
-                    ) =>
-                {
-                    if self
-                        .release
-                        .as_ref()
-                        .is_none_or(|old| old.version != release.version)
-                    {
-                        self.intro = None;
-                        self.release = Some(release);
-                        self.phase = Phase::Available;
-                    }
-                }
-                updates::Message::Available(_) => {}
+                updates::Message::Available(release) => self.pending_release = Some(release),
                 updates::Message::Progress(percent) => self.phase = Phase::Downloading(percent),
+                updates::Message::Retrying => {
+                    self.phase = Phase::Retrying;
+                    self.progress = Motion::default();
+                    self.intro = Some(now);
+                }
                 updates::Message::Prepared(id) => {
-                    self.phase = Phase::Restarting(Some(id), now + Duration::from_millis(650))
+                    self.phase = Phase::Restarting(Some(id), now + Duration::from_millis(650));
                 }
                 updates::Message::Failed(error) => self.phase = Phase::Failed(error),
             }
+        }
+        self.offer_pending_release();
+    }
+
+    fn offer_pending_release(&mut self) {
+        if matches!(
+            self.phase,
+            Phase::Downloading(_) | Phase::Retrying | Phase::Restarting(..) | Phase::Installed
+        ) {
+            return;
+        }
+        if let Some(release) = self.pending_release.take() {
+            if self
+                .release
+                .as_ref()
+                .is_none_or(|old| old.version != release.version)
+            {
+                self.intro = None;
+                self.phase = Phase::Available;
+            }
+            self.release = Some(release);
         }
     }
 
@@ -173,6 +189,7 @@ impl UpdateUi {
             self.phase = Phase::Idle;
             self.release = None;
         }
+        self.offer_pending_release();
     }
 
     pub fn restart_if_ready(&mut self, now: Instant) -> bool {
@@ -218,7 +235,7 @@ impl UpdateUi {
         self.progress.value != target
             || (!reduce
                 && self.open
-                && (matches!(self.phase, Phase::Downloading(0))
+                && (matches!(self.phase, Phase::Downloading(0) | Phase::Retrying)
                     || self.changelog_started.is_some_and(|start| {
                         now.saturating_duration_since(start) < Duration::from_millis(650)
                     })))
@@ -395,23 +412,54 @@ impl UpdateUi {
         }
         let mut label = font.clone();
         label.set_size(12.0);
-        notes_controls(self.lines(&label).len()).2.bottom + PANEL_BOTTOM_PAD
+        notes_controls(notes_height(&self.note_pages(&label)))
+            .2
+            .bottom
+            + PANEL_BOTTOM_PAD
     }
 
-    fn lines(&self, label: &Font) -> Vec<String> {
-        self.release
-            .as_ref()
-            .map(|release| {
-                release
-                    .notes
-                    .iter()
-                    .flat_map(|text| {
-                        wrap_full_text(label, text, RIGHT - LEFT - 2.0, 12)
-                            .unwrap_or_else(|| vec![fit_label(label, text, RIGHT - LEFT - 2.0)])
-                    })
-                    .collect()
-            })
-            .unwrap_or_default()
+    fn note_pages(&self, label: &Font) -> Vec<Vec<NoteLine>> {
+        let Some(release) = &self.release else {
+            return Vec::new();
+        };
+        let mut pages = Vec::new();
+        let mut page = Vec::new();
+        let bullet_prefix = "•  ";
+        let bullet_inset = text_fallback::width(label, bullet_prefix);
+        for note in &release.notes {
+            let heading = note.strip_prefix("## ");
+            let bullet = note.strip_prefix("- ");
+            let text = heading.or(bullet).unwrap_or(note);
+            let inset = if bullet.is_some() { bullet_inset } else { 0.0 };
+            let width = RIGHT - LEFT - inset - 2.0;
+            let wrap = if heading.is_some() {
+                vec![fit_label(label, text, width)]
+            } else {
+                wrap_full_text(label, text, width, CHANGELOG_LINES)
+                    .unwrap_or_else(|| vec![fit_label(label, text, width)])
+            };
+            if heading.is_some() && page.len() == CHANGELOG_LINES - 1 {
+                pages.push(std::mem::take(&mut page));
+            }
+            for (index, mut text) in wrap.into_iter().enumerate() {
+                let first = bullet.is_some() && index == 0;
+                if first {
+                    text.insert_str(0, bullet_prefix);
+                }
+                page.push(NoteLine {
+                    text,
+                    inset: if first { 0.0 } else { inset },
+                    heading: heading.is_some(),
+                });
+                if page.len() == CHANGELOG_LINES {
+                    pages.push(std::mem::take(&mut page));
+                }
+            }
+        }
+        if !page.is_empty() {
+            pages.push(page);
+        }
+        pages
     }
 
     pub fn draw_panel(
@@ -456,9 +504,9 @@ impl UpdateUi {
                 } else {
                     now.saturating_duration_since(started).as_secs_f32()
                 };
-                let lines = self.lines(label);
-                let pages = lines.len().div_ceil(CHANGELOG_LINES).max(1);
-                if lines.is_empty() {
+                let notes = self.note_pages(label);
+                let pages = notes.len().max(1);
+                if notes.is_empty() {
                     draw_label(
                         canvas,
                         label,
@@ -468,23 +516,22 @@ impl UpdateUi {
                         secondary,
                     );
                 }
-                for (index, line) in lines
-                    .iter()
-                    .skip(self.page * CHANGELOG_LINES)
-                    .take(CHANGELOG_LINES)
-                    .enumerate()
-                {
+                for (index, line) in notes.get(self.page).into_iter().flatten().enumerate() {
                     let line_phase = smooth_unit((age - 0.055 * index as f32) / 0.32);
                     draw_label(
                         canvas,
                         label,
-                        line,
-                        LEFT,
+                        &line.text,
+                        LEFT + line.inset,
                         NOTES_TOP + index as f32 * NOTES_STEP + 5.0 * (1.0 - line_phase),
-                        Color::from_argb((alpha as f32 * line_phase) as u8, 165, 173, 188),
+                        if line.heading {
+                            Color::from_argb((alpha as f32 * line_phase) as u8, 235, 238, 245)
+                        } else {
+                            Color::from_argb((alpha as f32 * line_phase) as u8, 165, 173, 188)
+                        },
                     );
                 }
-                let (previous, next, details) = notes_controls(lines.len());
+                let (previous, next, details) = notes_controls(notes_height(&notes));
                 keycap(
                     canvas,
                     details,
@@ -524,11 +571,21 @@ impl UpdateUi {
                 if self.release.is_some() {
                     let retry = retry_button();
                     keycap(canvas, retry, Icon::Reset, alpha, hover.hit(retry), buttons);
+                    let details = failure_details_button();
+                    keycap(
+                        canvas,
+                        details,
+                        Icon::OpenExternal,
+                        alpha,
+                        hover.hit(details),
+                        buttons,
+                    );
                 }
             }
             _ => {
                 let (status, percent) = match self.phase {
                     Phase::Downloading(value) => ("Скачивание", Some(value)),
+                    Phase::Retrying => ("Повторное скачивание…", None),
                     Phase::Restarting(..) => ("Установка и перезапуск…", Some(100)),
                     _ => ("Готово к скачиванию", None),
                 };
@@ -553,7 +610,7 @@ impl UpdateUi {
                         filled.height(),
                     );
                     rounded(canvas, tip, 3.0, Color::from_argb(alpha, 210, 225, 245));
-                } else if !reduce && matches!(self.phase, Phase::Downloading(0)) {
+                } else if !reduce && matches!(self.phase, Phase::Downloading(0) | Phase::Retrying) {
                     let x = bar.left + smooth_unit(self.progress_phase(now)) * (bar.width() - 30.0);
                     let pulse = Rect::from_xywh(x, bar.top, 30.0, bar.height());
                     let fade = (self.progress_phase(now) * std::f32::consts::PI).sin();
@@ -590,16 +647,27 @@ impl UpdateUi {
             && contains(retry_button(), cursor)
         {
             self.start();
+        } else if matches!(self.phase, Phase::Failed(_))
+            && contains(failure_details_button(), cursor)
+        {
+            if let Some(release) = &self.release {
+                let _ = spotify::open_browser(&release.page());
+            }
         } else if matches!(self.phase, Phase::Installed) {
             let mut label = font.clone();
             label.set_size(12.0);
-            let line_count = self.lines(&label).len();
-            let (previous, next, details) = notes_controls(line_count);
+            let notes = self.note_pages(&label);
+            let (previous, next, details) = notes_controls(notes_height(&notes));
             if contains(previous, cursor) {
-                self.page = self.page.saturating_sub(1);
+                if self.page > 0 {
+                    self.page -= 1;
+                    self.changelog_started = None;
+                }
             } else if contains(next, cursor) {
-                let pages = line_count.div_ceil(CHANGELOG_LINES).max(1);
-                self.page = (self.page + 1).min(pages - 1);
+                if self.page + 1 < notes.len() {
+                    self.page += 1;
+                    self.changelog_started = None;
+                }
             } else if contains(details, cursor) {
                 if let Some(release) = &self.release {
                     let _ = spotify::open_browser(&release.page());
@@ -615,6 +683,35 @@ pub(super) fn back_button() -> Rect {
 
 fn retry_button() -> Rect {
     trailing_button(RIGHT, PANEL_TOP + 17.0, 0)
+}
+
+fn failure_details_button() -> Rect {
+    trailing_button(RIGHT, PANEL_TOP + 17.0, 1)
+}
+
+fn notes_height(pages: &[Vec<NoteLine>]) -> usize {
+    pages.iter().map(Vec::len).max().unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn closing_changelog_offers_release_discovered_in_background() {
+        let installed = updates::Release::preview();
+        let mut next = installed.clone();
+        next.version = "999.0.0".into();
+        let mut ui = UpdateUi::default();
+        ui.restore(updates::ResultNotice::Installed(installed));
+        ui.pending_release = Some(next);
+        ui.offer_pending_release();
+        assert!(matches!(ui.phase, Phase::Installed));
+        assert!(ui.pending_release.is_some());
+        ui.close();
+        assert!(matches!(ui.phase, Phase::Available));
+        assert_eq!(ui.release.unwrap().version, "999.0.0");
+    }
 }
 
 fn notes_controls(line_count: usize) -> (Rect, Rect, Rect) {

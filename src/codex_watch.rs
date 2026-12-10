@@ -280,8 +280,9 @@ mod tests {
                 watcher.observe(window)
             })();
             CoUninitialize();
-            let (_, _, working) = result.expect("Codex accessibility tree should be readable");
-            println!("Codex composer reports working: {working}");
+            let (question, approval, working) =
+                result.expect("Codex accessibility tree should be readable");
+            println!("Codex observer: question={}, approval={approval}, working={working}", question.is_some());
             if std::env::var_os("WINDOW_ISLAND_EXPECT_CODEX_WORKING").is_some() {
                 assert!(working, "expected the visible Stop button in the Codex composer");
             }
