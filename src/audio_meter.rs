@@ -103,6 +103,7 @@ impl Spectrum {
 }
 
 pub struct Meter {
+    wake: std::sync::mpsc::SyncSender<()>,
     enabled: Arc<AtomicBool>,
     eclipse_enabled: Arc<AtomicBool>,
     alive: Arc<AtomicBool>,
@@ -112,6 +113,7 @@ impl Meter {
     #[cfg(test)]
     pub(crate) fn benchmark() -> Self {
         Self {
+            wake: std::sync::mpsc::sync_channel(1).0,
             enabled: Arc::new(AtomicBool::new(false)),
             eclipse_enabled: Arc::new(AtomicBool::new(false)),
             alive: Arc::new(AtomicBool::new(true)),
@@ -143,22 +145,34 @@ impl Meter {
         let eclipse_enabled = Arc::new(AtomicBool::new(false));
         let (active, running, levels) = (enabled.clone(), alive.clone(), bands.clone());
         let eclipse = eclipse_enabled.clone();
+        let (wake, requests) = std::sync::mpsc::sync_channel(1);
         thread::spawn(move || {
-            let Ok(_com) = wmi::COMLibrary::without_security() else {
-                return;
-            };
+            let mut com = None;
+            let mut retry = Duration::from_millis(250);
             while running.load(Ordering::Relaxed) {
-                if !active.load(Ordering::Relaxed) {
-                    levels.clear();
-                    thread::sleep(Duration::from_millis(100));
+                if !active.load(Ordering::Acquire) {
+                    if requests.recv().is_err() { break; }
                     continue;
                 }
-                let _ = capture(&active, &running, &eclipse, &levels);
+                if com.is_none() {
+                    com = wmi::COMLibrary::without_security().ok();
+                }
+                let started = std::time::Instant::now();
+                let failed = com.is_none() || capture(&active, &running, &eclipse, &levels).is_err();
                 levels.clear();
-                thread::sleep(Duration::from_millis(250));
+                if !failed || started.elapsed() > Duration::from_secs(5) {
+                    retry = Duration::from_millis(250);
+                }
+                if failed && active.load(Ordering::Acquire) {
+                    if matches!(requests.recv_timeout(retry), Err(std::sync::mpsc::RecvTimeoutError::Disconnected)) {
+                        break;
+                    }
+                    retry = (retry * 2).min(Duration::from_secs(4));
+                }
             }
         });
         Self {
+            wake,
             enabled,
             eclipse_enabled,
             alive,
@@ -166,7 +180,10 @@ impl Meter {
         }
     }
     pub fn set_enabled(&self, enabled: bool) {
-        self.enabled.store(enabled, Ordering::Relaxed);
+        if self.enabled.load(Ordering::Relaxed) != enabled {
+            self.enabled.store(enabled, Ordering::Release);
+            if enabled { let _ = self.wake.try_send(()); }
+        }
     }
     pub fn set_eclipse_enabled(&self, enabled: bool) {
         self.eclipse_enabled.store(enabled, Ordering::Relaxed);
@@ -225,7 +242,7 @@ fn capture(
         if now >= next_device_check {
             next_device_check = now + Duration::from_secs(2);
             let current = enumerator.get_default_device(Direction::Render).and_then(|device| device.get_id()).ok();
-            if current.is_some() && current != device_id { break; }
+            if current != device_id || current.is_none() { break; }
         }
         capture.read_from_device_to_deque(&mut queue)?;
         let frames = queue.make_contiguous().chunks_exact(8);
@@ -406,6 +423,23 @@ pub(crate) fn benchmark_fft(mut measure: impl FnMut(&mut dyn FnMut())) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn idle_worker_wakes_only_on_enable_and_disconnects_on_drop() {
+        let mut meter = super::Meter::benchmark();
+        let (wake, requests) = std::sync::mpsc::sync_channel(1);
+        meter.wake = wake;
+        meter.set_enabled(false);
+        assert!(requests.try_recv().is_err());
+        meter.set_enabled(true);
+        assert!(requests.try_recv().is_ok());
+        meter.set_enabled(true);
+        assert!(requests.try_recv().is_err());
+        meter.set_enabled(false);
+        meter.set_enabled(true);
+        assert!(requests.try_recv().is_ok());
+        drop(meter);
+        assert_eq!(requests.try_recv(), Err(std::sync::mpsc::TryRecvError::Disconnected));
+    }
     use super::*;
 
     #[test]

@@ -1,5 +1,85 @@
 use super::*;
 
+// One image per stable grid slot. Rasterize at the exact device pixel phase,
+// so fractional DPI does not introduce another filtering pass.
+struct GridGlyph {
+    key: (Icon, u8, f32, f32, f32, f32),
+    image: skia_safe::Image,
+}
+
+fn grid_icon(canvas: &skia_safe::Canvas, rect: Rect, icon: Icon, alpha: u8, scale: f32, slot: usize) {
+    thread_local! {
+        static GLYPHS: std::cell::RefCell<[Option<GridGlyph>; quick_access::Shortcut::ALL.len() * 3]> =
+            const { std::cell::RefCell::new([const { None }; quick_access::Shortcut::ALL.len() * 3]) };
+    }
+    let matrix = canvas.local_to_device_as_3x3();
+    let dpi = matrix.scale_x();
+    if !matrix.is_scale_translate() || dpi != matrix.scale_y() || !(0.25..=4.0).contains(&dpi) {
+        return draw_button_icon(canvas, rect, icon, alpha, scale);
+    }
+    let center = matrix.map_point(rect.center());
+    let radius = (14.0 * dpi).ceil();
+    let origin = (center.x.floor() - radius, center.y.floor() - radius);
+    let dx = center.x - origin.0;
+    let dy = center.y - origin.1;
+    let key = (icon, alpha, scale, dpi, dx, dy);
+    GLYPHS.with(|cache| {
+        let entry = &mut cache.borrow_mut()[slot];
+        if entry.as_ref().is_none_or(|old| old.key != key) {
+            let size = radius as i32 * 2 + 1;
+            let Some(mut surface) = skia_safe::surfaces::raster_n32_premul((size, size)) else {
+                return draw_button_icon(canvas, rect, icon, alpha, scale);
+            };
+            let local = surface.canvas();
+            local.translate((dx, dy));
+            local.scale((dpi, dpi));
+            draw_button_icon(local, Rect::from_xywh(-12.0, -12.0, 24.0, 24.0), icon, alpha, scale);
+            *entry = Some(GridGlyph { key, image: surface.image_snapshot() });
+        }
+        if let Some(glyph) = entry {
+            canvas.save();
+            canvas.reset_matrix();
+            canvas.draw_image(&glyph.image, origin, None);
+            canvas.restore();
+        }
+    });
+}
+
+#[test]
+fn cached_grid_glyphs_follow_dpi_opacity_and_slot_changes() {
+    let mut surface = skia_safe::surfaces::raster_n32_premul((96, 96)).unwrap();
+    let info = surface.image_info();
+    for dpi in [1.0, 1.25, 1.5, 2.0] {
+        let mut render = |icon, alpha, cached| {
+            let canvas = surface.canvas();
+            canvas.clear(Color::TRANSPARENT);
+            canvas.save();
+            canvas.scale((dpi, dpi));
+            let rect = Rect::from_xywh(10.0, 10.0, 24.0, 24.0);
+            if cached {
+                grid_icon(canvas, rect, icon, alpha, 0.8, 0);
+            } else {
+                draw_button_icon(canvas, rect, icon, alpha, 0.8);
+            }
+            canvas.restore();
+            let mut pixels = vec![0; 96 * 96 * 4];
+            assert!(surface.read_pixels(&info, &mut pixels, 96 * 4, (0, 0)));
+            pixels
+        };
+        for shortcut in quick_access::Shortcut::ALL {
+            let icon = shortcut_icon(shortcut);
+            for alpha in [255, 127] {
+                let expected = render(icon, alpha, false);
+                let cached = render(icon, alpha, true);
+                assert!(cached == render(icon, alpha, true));
+                let delta: u32 = cached.iter().zip(&expected).map(|(a, b)| a.abs_diff(*b) as u32).sum();
+                let total: u32 = expected.iter().map(|&v| v as u32).sum();
+                assert!(delta * 20 < total, "{shortcut:?} {dpi} {alpha} {delta}/{total}");
+            }
+        }
+    }
+}
+
 pub(super) struct PanelFrame<'a> {
     pub now: Instant,
     pub progress: f32,
@@ -13,7 +93,7 @@ pub(super) struct PanelFrame<'a> {
 
 impl App {
     pub(super) fn panel_warm_deadline(&self) -> Option<Instant> {
-        if self.startup_proxy.is_some() || self.reduce || self.expanded || self.hovered
+        if self.startup_proxy.is_some() || self.tucked || self.reduce || self.expanded || self.hovered
             || self.file_hover || self.moving || self.opening.value > 0.0 || self.updates.open
         {
             return None;
@@ -32,14 +112,34 @@ impl App {
         let panel = self.panel();
         let (shortcut_layout, extra_rows_height) = self.shortcut_layout();
         let scale = self.display.scale;
-        gpu.warm_panel(|canvas| {
+        gpu.warm_panel(|canvas, stage| {
             canvas.clear(Color::TRANSPARENT);
             canvas.save();
             canvas.scale((scale, scale));
+            // The first music notification uses a separate render target. Prepare
+            // that pipeline on the idle back buffer, never on a presented frame.
+            let gpu_renderer::GpuWarmup::Panel(frames) = stage else {
+                if self.visualizer_style == visualizer::Style::Bars {
+                    let header = Rect::from_xywh(10.0, 0.0, 380.0, 64.0);
+                    canvas.save_layer_alpha_f(header, 1.0);
+                    visualizer::Visualizer {
+                        style: visualizer::Style::Bars, count: audio_meter::VISUAL_BANDS,
+                        levels: [0.5; audio_meter::VISUAL_BANDS], motion: [0.0; 4],
+                        accent: [210.0; 3], sheen: [255.0; 3],
+                        music: 1.0, visibility: 1.0, opacity: 1.0,
+                    }.draw(canvas, Rect::from_xywh(240.0, 10.0, 120.0, 42.0));
+                    mask_music_notice(canvas, header, Rect::from_xywh(320.5, 0.0, 380.0, 64.0), 0.5);
+                    canvas.restore();
+                }
+                canvas.restore();
+                return;
+            };
             let mut opening = Motion::default();
-            for frame in 0..=17 {
+            let last = gpu_renderer::WARM_PANEL_FRAMES - 1;
+            for frame in 0..frames.end {
                 opening.step(1.0, 1.0 / 60.0, 22.0, false);
-                let progress = if frame == 17 { 1.0 } else { opening.value };
+                if frame < frames.start { continue; }
+                let progress = if frame == last { 1.0 } else { opening.value };
                 if progress <= 0.20 { continue; }
                 let width = 240.0 + 160.0 * progress;
                 let height = 46.0 + (panel.height() - 46.0) * progress;
@@ -465,6 +565,59 @@ impl App {
                 keycap(canvas, tab, icon, alpha, self.hover_regions.hit(tab), &mut self.buttons);
             }
             match view {
+                Shortcut::Performance => {
+                    let (toggle, previous, next) = performance::controls();
+                    let state = &self.performance;
+                    let size = performance::WINDOWS_PER_PAGE;
+                    let pages = state.windows.len().div_ceil(size);
+                    keycap(canvas, toggle, if state.enabled { Icon::Check } else { Icon::Plus },
+                        alpha, self.hover_regions.hit(toggle), &mut self.buttons);
+                    for (rect, icon, enabled) in [(previous, Icon::Previous, self.page > 0),
+                        (next, Icon::Next, self.page + 1 < pages)] {
+                        keycap(canvas, rect, icon, if enabled { alpha } else { alpha / 3 },
+                            enabled && self.hover_regions.hit(rect), &mut self.buttons);
+                    }
+                    for (index, &window) in state.windows.iter().skip(self.page * size).take(size).enumerate() {
+                        let row = performance::window_row(index);
+                        let selected = state.window == Some(window);
+                        begin_list_row(canvas, row, alpha, self.hover_regions.hit(row), selected, &mut self.buttons);
+                        let title = fit_label(&label, &target_title(window), row.width() - 52.0);
+                        draw_label(canvas, &label, &title, row.left + 11.0, row.center_y() + 4.0,
+                            Color::from_argb(alpha, 235, 238, 245));
+                        if selected {
+                            draw_button_icon(canvas, trailing_button(row.right - 3.0, row.center_y() - 16.0, 0),
+                                Icon::Check, alpha, 0.8);
+                        }
+                        canvas.restore();
+                    }
+                    let sample = state.monitor.as_ref().map(|monitor| monitor.sample).unwrap_or_default();
+                    let needs_service = !state.service_installed;
+                    let hint = if state.service_setup_failed {
+                        "Установка PresentMon не завершилась"
+                    } else if state.windows.is_empty() {
+                        "Нет доступных окон"
+                    } else if let Some(error) = sample.fps_error {
+                        if needs_service { "Нужна служба Window Island FPS" } else { error }
+                    } else if state.window.is_none() {
+                        "Выбери окно для FPS"
+                    } else if state.enabled && sample.fps.is_none() {
+                        "Ожидание кадров"
+                    } else {
+                        ""
+                    };
+                    let hint_width = if needs_service { performance::service_button().left - LEFT - 8.0 } else { RIGHT - LEFT };
+                    let hint = fit_label(&label, hint, hint_width);
+                    draw_label(canvas, &label, &hint, LEFT, PANEL_TOP + 140.0, text_secondary);
+                    if needs_service {
+                        let button = performance::service_button();
+                        begin_button(canvas, button, alpha,
+                            !state.service_setup_running() && self.hover_regions.hit(button), false, &mut self.buttons);
+                        let text = if state.service_setup_running() { "Установка…" } else { "Настроить FPS" };
+                        let width = label.measure_str(text, None).0;
+                        draw_label(canvas, &label, text, button.center_x() - width / 2.0, PANEL_TOP + 140.0, text_secondary);
+                        canvas.restore();
+                    }
+                }
                 Shortcut::ScreenTranslate => {
                     for (_, rect, name) in translation_buttons() {
                         begin_button(canvas, rect, alpha, self.hover_regions.hit(rect),
@@ -1228,10 +1381,21 @@ impl App {
                 canvas.restore();
             }
             draw_label(canvas, &label, visualizer_label, LEFT, visualizer_style_button(0).top + 21.0, primary);
-        } else if self.settings {
+        } else if self.settings && !self.settings_placement_open {
             draw_settings_group(canvas, music_settings_bounds(), alpha);
             draw_settings_group(canvas, system_settings_bounds(), alpha);
-            draw_settings_group(canvas, placement_settings_bounds(self.settings_placement_open, extra_rows_height), alpha);
+            let placement_bounds = placement_settings_bounds();
+            draw_settings_group(canvas, placement_bounds, alpha);
+            {
+                let hint = "Потяни часы вверх, чтобы скрыть. Нажми полоску для возврата.";
+                let mut hint_font = label.clone();
+                let width = hint_font.measure_str(hint, None).0;
+                if width > RIGHT - LEFT {
+                    hint_font.set_size(12.0 * (RIGHT - LEFT) / width);
+                }
+                let x = (W as f32 - hint_font.measure_str(hint, None).0) * 0.5;
+                draw_label(canvas, &hint_font, hint, x, placement_bounds.bottom + SWIPE_HINT_HEIGHT - 3.0, text_secondary);
+            }
             let primary = Color::from_argb(alpha, 235, 238, 245);
             let button = account_button();
             let spotify_left = SETTINGS_LABEL_LEFT;
@@ -1344,108 +1508,110 @@ impl App {
             keycap(
                 canvas,
                 chevron,
-                if self.settings_placement_open {
-                    Icon::ChevronUp
-                } else {
-                    Icon::ChevronDown
-                },
+                Icon::Next,
                 alpha,
                 self.hover_regions.hit(placement),
                 &mut self.buttons,
             );
-            if self.settings_placement_open {
-                let clock = &self.clock.text;
-                let mut preview_font = self.font.clone();
-                preview_font.set_size(15.0);
-                let clock_width = preview_font.measure_str(clock, None).0;
-                let header = shortcut_preview_rect(settings_button());
-                let rows = extra_rows_height / SHORTCUT_ROW_STEP;
-                let preview = Rect::from_xywh(LEFT, header.top - 3.0,
-                    RIGHT - LEFT, BUTTON_SIZE + 6.0 + rows * SHORTCUT_PREVIEW_STEP);
-                rounded(canvas, preview, 12.0, Color::from_argb(alpha, 6, 6, 6));
-                draw_label(canvas, &preview_font, clock, (W as f32 - clock_width) / 2.0, header.top + 21.0, primary);
-                draw_button_icon(canvas, header, Icon::Settings, alpha, 1.0);
-                for &(shortcut, rect) in shortcut_layout {
-                    let rect = shortcut_preview_rect(rect);
-                    if self.shortcuts.has(shortcut) {
-                        begin_button(canvas, rect, alpha, self.hover_regions.hit(rect),
-                            self.reorder_selected == Some(shortcut), &mut self.buttons);
-                        draw_button_icon(canvas, rect, shortcut_icon(shortcut), alpha, 1.0);
-                        canvas.restore();
-                    } else {
-                        draw_tray_button(canvas, rect, shortcut_icon(shortcut), alpha - alpha / 3,
-                            self.hover_regions.hit(rect), &mut self.buttons);
-                    }
-                }
-                for (index, shortcut) in quick_access::Shortcut::ALL.into_iter().enumerate() {
-                    let tile = shortcut_setting_row(index, extra_rows_height);
-                    let selected = self.shortcuts.in_quick_access(shortcut);
-                    let eye = shortcut_visibility_button(tile);
-                    let hidden = self.shortcuts.hidden(shortcut);
-                    begin_list_row(
-                        canvas, tile, alpha,
-                        self.hover_regions.hit(shortcut_quick_button(tile)),
-                        false, &mut self.buttons,
-                    );
-                    let name = match shortcut {
-                        quick_access::Shortcut::AudioDevices => "Аудио",
-                        quick_access::Shortcut::ScreenText => "Распознать",
-                        quick_access::Shortcut::ScreenTranslate => "Перевод",
-                        _ => shortcut.label(),
-                    };
-                    let item_alpha = if hidden { alpha / 2 } else { alpha };
-                    let name = fit_label(&label, name, tile.width() - 86.0);
-                    let leading = Rect::from_xywh(tile.left, tile.top, 24.0, tile.height());
+        } else if self.settings {
+            let primary = Color::from_argb(alpha, 235, 238, 245);
+            let (previous, next, reset) = placement_header();
+            draw_label(canvas, &body, "Размещение", SETTINGS_LABEL_LEFT,
+                previous.top + 21.0, primary);
+            let pages = quick_access::Shortcut::ALL.len().div_ceil(PLACEMENT_PAGE_SIZE);
+            for (rect, icon, enabled) in [(previous, Icon::Previous, self.placement_page > 0),
+                (next, Icon::Next, self.placement_page + 1 < pages)] {
+                keycap(canvas, rect, icon, if enabled { alpha } else { alpha / 3 },
+                    enabled && self.hover_regions.hit(rect), &mut self.buttons);
+            }
+            let count = format!("{}/{}", self.placement_page + 1, pages);
+            let page_x = (previous.right + next.left - label.measure_str(&count, None).0) / 2.0;
+            draw_label(canvas, &label, &count, page_x, previous.center_y() + 4.0, text_secondary);
+            begin_button(canvas, reset, alpha, self.hover_regions.hit(reset), false, &mut self.buttons);
+            let reset_text = "Сброс";
+            let reset_width = label.measure_str(reset_text, None).0;
+            draw_label(canvas, &label, reset_text, reset.center_x() - reset_width / 2.0,
+                reset.center_y() + 4.0, text_secondary);
+            canvas.restore();
+
+            let mut preview_font = self.font.clone();
+            preview_font.set_size(15.0);
+            let header = shortcut_preview_rect(settings_button());
+            let rows = extra_rows_height / SHORTCUT_ROW_STEP;
+            let preview = Rect::from_xywh(LEFT, header.top - 3.0,
+                RIGHT - LEFT, BUTTON_SIZE + 6.0 + rows * SHORTCUT_PREVIEW_STEP);
+            rounded(canvas, preview, 12.0, Color::from_argb(alpha, 6, 6, 6));
+            let clock = &self.clock.text;
+            let clock_width = preview_font.measure_str(clock, None).0;
+            draw_label(canvas, &preview_font, clock, (W as f32 - clock_width) / 2.0, header.top + 21.0, primary);
+            draw_button_icon(canvas, header, Icon::Settings, alpha, 1.0);
+            for &(shortcut, rect) in shortcut_layout {
+                let rect = shortcut_preview_rect(rect);
+                let dragging = self.reorder_selected == Some(shortcut);
+                keycap(canvas, rect, shortcut_icon(shortcut), if dragging { alpha / 3 } else { alpha },
+                    self.hover_regions.hit(rect), &mut self.buttons);
+            }
+
+            let cache_icons = alpha == 255 && progress == 1.0 && canvas.recording_context().is_none();
+            for (index, shortcut) in quick_access::Shortcut::ALL.into_iter()
+                .skip(self.placement_page * PLACEMENT_PAGE_SIZE).take(PLACEMENT_PAGE_SIZE).enumerate()
+            {
+                let tile = shortcut_setting_row(index, extra_rows_height);
+                let enabled = !self.shortcuts.hidden(shortcut);
+                let leading = Rect::from_xywh(tile.left, tile.top, 25.0, tile.height());
+                let picker_open = self.placement_picker == Some(shortcut);
+                let selector = placement_selector(tile);
+                let trailing_left = if picker_open {
+                    placement_choices(tile, shortcut).next().map_or(selector.left, |(_, rect)| rect.left)
+                } else {
+                    selector.left
+                };
+                let name_width = trailing_left - leading.right - 8.0;
+                let name = fit_label(&label, shortcut.label(), name_width);
+                let item_alpha = if enabled { alpha } else { alpha / 2 };
+                if cache_icons {
+                    grid_icon(canvas, leading, shortcut_icon(shortcut), item_alpha, 0.80, index * 3);
+                } else {
                     draw_button_icon(canvas, leading, shortcut_icon(shortcut), item_alpha, 0.80);
-                    draw_label(
-                        canvas,
-                        &label,
-                        &name,
-                        leading.right,
-                        tile.center_y() + 5.0,
-                        Color::from_argb(item_alpha, 235, 238, 245),
-                    );
-                    let icon_rect = shortcut_quick_button(tile);
-                    let icon = if selected { Icon::Check } else { Icon::Plus };
-                    let pin_alpha = if selected { alpha } else { alpha / 2 };
-                    let (old, t) = self.buttons.icon_transition(icon_rect, icon);
-                    if old.is_some() {
-                        draw_save_morph(
-                            canvas,
-                            icon_rect,
-                            pin_alpha,
-                            if selected { t } else { 1.0 - t },
-                        );
-                    } else {
-                        draw_button_icon(canvas, icon_rect, icon, pin_alpha, 0.85);
-                    }
-                    canvas.restore();
-                    let icon = if self.shortcuts.hidden(shortcut) {
-                        Icon::EyeOff
-                    } else {
-                        Icon::Eye
-                    };
-                    let (hover, press) = self.buttons.values(eye, self.hover_regions.hit(eye));
-                    let (previous, transition) = self.buttons.icon_transition(eye, icon);
-                    let opacity = (alpha as f32 * (0.72 + 0.28 * hover)) as u8;
-                    let scale = 1.0 + 0.08 * hover - 0.18 * press;
-                    if let Some(old) = previous {
-                        draw_button_icon(
-                            canvas,
-                            eye,
-                            old,
-                            (opacity as f32 * (1.0 - transition)) as u8,
-                            scale,
-                        );
-                    }
-                    draw_button_icon(
-                        canvas,
-                        eye,
-                        icon,
-                        (opacity as f32 * transition) as u8,
-                        scale,
-                    );
                 }
+                draw_label(canvas, &label, &name, leading.right + 4.0, tile.center_y() + 4.0,
+                    Color::from_argb(item_alpha, 235, 238, 245));
+                let current = self.shortcuts.placement(shortcut);
+                if picker_open {
+                    for (place, rect) in placement_choices(tile, shortcut) {
+                        let selected = current == place;
+                        begin_button(canvas, rect, alpha, self.hover_regions.hit(rect), selected, &mut self.buttons);
+                        let text = place.label();
+                        let width = label.measure_str(text, None).0;
+                        draw_label(canvas, &label, text, rect.center_x() - width / 2.0, rect.center_y() + 4.0,
+                            if selected { primary } else { text_secondary });
+                        canvas.restore();
+                    }
+                } else {
+                    begin_button(canvas, selector, alpha, self.hover_regions.hit(selector), false, &mut self.buttons);
+                    let text = if current == quick_access::Placement::Hidden { "Скрыта" } else { current.label() };
+                    draw_label(canvas, &label, text, selector.left + 10.0, selector.center_y() + 4.0,
+                        if enabled { primary } else { text_secondary });
+                    let chevron = Rect::from_xywh(selector.right - 26.0, selector.top, 24.0, selector.height());
+                    draw_button_icon(canvas, chevron, Icon::ChevronDown, item_alpha, 0.72);
+                    canvas.restore();
+                }
+                let toggle = placement_function_toggle(tile);
+                let track = Rect::from_xywh(toggle.center_x() - 16.0, toggle.center_y() - 9.0, 32.0, 18.0);
+                let hovered = self.hover_regions.hit(toggle);
+                let shade = match (enabled, hovered) {
+                    (true, true) => 133, (true, false) => 109,
+                    (false, true) => 61, (false, false) => 44,
+                };
+                rounded(canvas, track, 9.0, Color::from_argb(alpha, shade, shade + 3, shade + 8));
+                let dot_x = if enabled { track.right - 9.0 } else { track.left + 9.0 };
+                let dot = Rect::from_xywh(dot_x - 6.0, track.center_y() - 6.0, 12.0, 12.0);
+                rounded(canvas, dot, 6.0, if enabled { primary } else { text_secondary });
+            }
+            if let Some(shortcut) = self.reorder_selected {
+                let drag = Rect::from_xywh(self.cursor.0 as f32 - 16.0, self.cursor.1 as f32 - 16.0, 32.0, 32.0);
+                rounded(canvas, drag, 10.0, Color::from_argb(alpha, 41, 43, 48));
+                draw_button_icon(canvas, drag, shortcut_icon(shortcut), alpha, 1.0);
             }
         } else {
             for &(shortcut, rect) in shortcut_layout {

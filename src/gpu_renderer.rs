@@ -30,11 +30,21 @@ use windows::{
     },
 };
 const COUNT: usize = 2;
+pub(super) const WARM_PANEL_FRAMES: usize = 18;
+const WARM_PANEL_BATCH: usize = 3;
+
+pub(super) enum GpuWarmup {
+    MusicNotice,
+    Panel(std::ops::Range<usize>),
+}
+
 pub struct D3dGpu {
     swap: IDXGISwapChain3,
     context: DirectContext,
     lost: bool,
     panel_warm_at: Option<std::time::Instant>,
+    notice_warmed: bool,
+    panel_warm_frame: usize,
     surfaces: [(Surface, BackendRenderTarget); COUNT],
     _composition: IDCompositionDevice,
     _target: IDCompositionTarget,
@@ -135,6 +145,8 @@ impl D3dGpu {
                 context,
                 lost: false,
                 panel_warm_at: Some(std::time::Instant::now() + std::time::Duration::from_millis(250)),
+                notice_warmed: false,
+                panel_warm_frame: 0,
                 surfaces,
                 _composition: composition,
                 _target: target,
@@ -146,15 +158,29 @@ impl D3dGpu {
         let i = unsafe { self.swap.GetCurrentBackBufferIndex() } as usize;
         self.surfaces[i].0.canvas()
     }
-    fn warm_panel(&mut self, draw: impl FnOnce(&skia_safe::Canvas)) {
+    fn warm_panel(&mut self, draw: impl FnOnce(&skia_safe::Canvas, GpuWarmup)) {
         if self.panel_warm_at.take().is_none() {
             return;
         }
+        let stage = if !self.notice_warmed {
+            self.notice_warmed = true;
+            GpuWarmup::MusicNotice
+        } else if self.panel_warm_frame < WARM_PANEL_FRAMES {
+            let start = self.panel_warm_frame;
+            self.panel_warm_frame = (start + WARM_PANEL_BATCH).min(WARM_PANEL_FRAMES);
+            GpuWarmup::Panel(start..self.panel_warm_frame)
+        } else {
+            return;
+        };
         let index = unsafe { self.swap.GetCurrentBackBufferIndex() } as usize;
         // Prepare the same render programs on an unpresented swap-chain buffer.
         let surface = &mut self.surfaces[index].0;
-        draw(surface.canvas());
+        draw(surface.canvas(), stage);
         self.context.flush_and_submit_surface(surface, None);
+        if self.panel_warm_frame < WARM_PANEL_FRAMES {
+            // Return to the message loop between submissions so input can interrupt warmup.
+            self.panel_warm_at = Some(std::time::Instant::now() + std::time::Duration::from_millis(32));
+        }
     }
 
     pub fn present(&mut self) -> windows::core::Result<()> {
@@ -242,7 +268,7 @@ impl Gpu {
         }
     }
 
-    pub(super) fn warm_panel(&mut self, draw: impl FnOnce(&skia_safe::Canvas)) {
+    pub(super) fn warm_panel(&mut self, draw: impl FnOnce(&skia_safe::Canvas, GpuWarmup)) {
         if let Self::D3d(gpu) = self {
             gpu.warm_panel(draw);
         }
@@ -250,7 +276,10 @@ impl Gpu {
 
     pub(super) fn panel_drawn(&mut self) {
         if let Self::D3d(gpu) = self {
-            gpu.panel_warm_at = None;
+            gpu.panel_warm_frame = WARM_PANEL_FRAMES;
+            if gpu.notice_warmed {
+                gpu.panel_warm_at = None;
+            }
         }
     }
 

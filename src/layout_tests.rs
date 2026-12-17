@@ -1370,7 +1370,7 @@ fn more_tools_keep_quick_settings_separate_and_fit_the_panel() {
     let hidden = quick_access::Shortcut::ScreenMirror;
     let mut shortcuts = quick_access::Shortcuts::benchmark(hidden.mask());
     shortcuts.benchmark_hide_quick(hidden);
-    assert!(shortcuts.has(hidden));
+    assert_eq!(shortcuts.placement(hidden), quick_access::Placement::More);
     assert!(!shortcuts.hidden(hidden));
     assert!(!ordered_shortcuts(&quick_access::Shortcut::ALL, shortcuts, true).contains(&hidden));
     assert!(secondary_shortcuts(shortcuts, true).contains(&hidden));
@@ -1391,14 +1391,14 @@ fn more_tools_keep_quick_settings_separate_and_fit_the_panel() {
     assert!(more_tools_button(base).bottom < more_tool_row(base, 0).top);
     assert_eq!(more_tools_height(base, 0, true), base);
     let tile = shortcut_setting_row(0, 0.0);
-    assert_eq!(shortcut_quick_button(tile).right, shortcut_visibility_button(tile).left);
+    assert_eq!(placement_function_toggle(tile).right, tile.right);
 }
 
 #[test]
 fn settings_controls_have_consistent_spacing() {
     let group = music_settings_bounds();
     let system_group = system_settings_bounds();
-    let placement_group = placement_settings_bounds(false, 0.0);
+    let placement_group = placement_settings_bounds();
     let (lyrics, mode) = music_setting_rows();
     assert_eq!(lyrics.right, mode.left);
     assert_eq!(lyrics.top, mode.top);
@@ -1406,12 +1406,16 @@ fn settings_controls_have_consistent_spacing() {
     assert!(mode.bottom < group.bottom);
     assert_eq!(system_group.top - group.bottom, SETTINGS_GROUP_GAP);
     assert_eq!(placement_group.top - system_group.bottom, SETTINGS_GROUP_GAP);
-    for row in 0..4 {
-        let left = shortcut_setting_row(row * 2, 0.0);
-        let right = shortcut_setting_row(row * 2 + 1, 0.0);
-        assert_eq!(left.top, right.top);
-        assert_eq!(right.left - left.right, 8.0);
-        assert_eq!(shortcut_setting_row((row + 1) * 2, 0.0).top - left.bottom, PLACEMENT_ROW_GAP);
+    for row in 0..PLACEMENT_PAGE_SIZE - 1 {
+        let first = shortcut_setting_row(row, 0.0);
+        let next = shortcut_setting_row(row + 1, 0.0);
+        assert_eq!(next.top - first.bottom, PLACEMENT_ROW_GAP);
+        let choices: Vec<_> = placement_choices(first, quick_access::Shortcut::Mixer).collect();
+        assert!(choices.windows(2).all(|pair| pair[0].1.right < pair[1].1.left));
+        let toggle = placement_function_toggle(first);
+        assert!(choices.first().unwrap().1.left >= first.left + 100.0);
+        assert!(choices.last().unwrap().1.right < toggle.left);
+        assert_eq!(toggle.left - placement_selector(first).right, CONTROL_GAP);
     }
     let [(_, light, _), (_, gpu, _)] = renderer_buttons();
     let restart = renderer_restart_button();
@@ -1432,7 +1436,13 @@ fn settings_controls_have_consistent_spacing() {
         settings_icon_button(placement_button()).right] {
         assert_eq!(right, SETTINGS_RIGHT);
     }
-    assert_eq!(settings_height(false, 0.0), placement_button().bottom + SETTINGS_GROUP_PAD + PANEL_BOTTOM_PAD);
+    assert_eq!(settings_height(false, 0.0), placement_button().bottom + SETTINGS_GROUP_PAD + SWIPE_HINT_HEIGHT + PANEL_BOTTOM_PAD);
+    let (previous, next, reset) = placement_header();
+    assert!(previous.right < next.left && next.right < reset.left);
+    assert!(reset.bottom < shortcut_preview_rect(settings_button()).top);
+    assert_eq!(settings_height(true, 0.0),
+        shortcut_setting_row(PLACEMENT_PAGE_SIZE - 1, 0.0).bottom + PANEL_BOTTOM_PAD);
+    assert!(settings_height(true, 0.0) < settings_height(false, 0.0));
     for count in 0..=quick_access::Shortcut::ALL.len() {
         for clock_width in [56.0, 155.0, 220.0] {
             let (buttons, _, offset) = shortcut_positions(count, clock_width);
@@ -1554,8 +1564,11 @@ fn quick_access_controls_fit_all_combinations() {
     assert_eq!(with_overflow[header].top, settings_button().top + SHORTCUT_ROW_STEP);
     assert_eq!(&with_overflow[..header], without_overflow.as_slice());
     let mask = quick_access::Shortcut::ScreenMirror.mask();
+    let order: Vec<_> = [quick_access::Shortcut::ScreenMirror].into_iter()
+        .chain(quick_access::Shortcut::ALL.into_iter().filter(|shortcut| *shortcut != quick_access::Shortcut::ScreenMirror))
+        .collect();
     let ordered = ordered_shortcuts(
-        &quick_access::Shortcut::ALL, quick_access::Shortcuts::benchmark(mask), true,
+        &order, quick_access::Shortcuts::benchmark(mask), true,
     );
     assert_eq!(ordered[0], quick_access::Shortcut::ScreenMirror);
     assert_eq!(ordered.iter().filter(|&&shortcut| shortcut == ordered[0]).count(), 1);

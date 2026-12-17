@@ -240,7 +240,9 @@ impl App {
                 let _ = request.reply.send(None);
             }
         }
-        if !self.expanded && self.opening.value == 0.0 && self.codex_reply_id.is_none() {
+        if !self.expanded && self.opening.value == 0.0 && self.codex_reply_id.is_none()
+            && !self.shortcuts.hidden(quick_access::Shortcut::Claude)
+        {
             if let Some((request, _)) = self.claude_pending.take() {
                 self.present_claude_request(request);
             }
@@ -259,7 +261,7 @@ impl App {
         {
             self.clear_notification_banner();
         }
-        if retire_notification_on_open(
+        if !self.notification_retiring && retire_notification_on_open(
             self.notification_was_expanded,
             self.expanded,
             self.notification.is_some(),
@@ -283,7 +285,7 @@ impl App {
                 *started = now;
             }
         }
-        let notice_target = if !self.expanded
+        let notice_target = if !self.expanded && !self.notification_retiring
             && self
                 .notification
                 .as_ref()

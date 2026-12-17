@@ -51,7 +51,7 @@ fn artwork_worker(wake: Weak<Sender<Action>>) ->
 {
     let (send, jobs) = mpsc::channel::<(u64, MediaProperties, Option<Arc<Cover>>)>();
     let (results, receive) = mpsc::channel();
-    thread::spawn(move || {
+    let _ = thread::Builder::new().name("island-artwork".into()).spawn(move || {
         let Ok(_com) = wmi::COMLibrary::without_security() else { return };
         while let Ok(mut job) = jobs.recv() {
             while let Ok(newer) = jobs.try_recv() { job = newer; }
@@ -301,8 +301,10 @@ pub fn start(
     let command_tx = Arc::new(command_tx);
     let sender = Arc::downgrade(&command_tx);
     thread::spawn(move || {
-        let Ok(_com) = wmi::COMLibrary::without_security() else {
-            return;
+        let _com = loop {
+            if let Ok(com) = wmi::COMLibrary::without_security() { break com; }
+            if sender.strong_count() == 0 { return; }
+            thread::sleep(RETRY_DELAY);
         };
         let manager = loop {
             if let Ok(manager) = Manager::RequestAsync().and_then(complete) {
@@ -331,7 +333,8 @@ pub fn start(
         let mut watched: Option<SessionEvents> = None;
         let mut last: Option<Option<Track>> = None;
         let mut first = true;
-        let (cover_jobs, cover_results) = artwork_worker(sender.clone());
+        let (mut cover_jobs, mut cover_results) = artwork_worker(sender.clone());
+        let mut restart_cover = None;
         let mut artwork = ArtworkRefresh::new(Instant::now());
         let mut previous_cover: Option<Arc<Cover>> = None;
         let mut different_album = false;
@@ -514,7 +517,20 @@ pub fn start(
                 artwork.checks = 0;
                 artwork.due = artwork.due.min(now + Duration::from_millis(180));
             }
-            while let Ok((generation, cover)) = cover_results.try_recv() {
+            if restart_cover.is_some_and(|due| now >= due) {
+                (cover_jobs, cover_results) = artwork_worker(sender.clone());
+                restart_cover = None;
+                artwork.reset(now);
+            }
+            while restart_cover.is_none() {
+                let (generation, cover) = match cover_results.try_recv() {
+                    Ok(result) => result,
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        restart_cover = Some(now + RETRY_DELAY);
+                        break;
+                    }
+                };
                 if !artwork.complete(generation, now, cover.is_some()) { continue; }
                 if let (Some(current), Some(cover)) = (&mut track, cover) {
                     let is_previous = artwork.checks == 1 && different_album
@@ -526,7 +542,7 @@ pub fn start(
                 }
             }
             if let (Some(current), Some(properties)) = (track.as_ref(), props) {
-                if !artwork.pending && now >= artwork.due {
+                if restart_cover.is_none() && !artwork.pending && now >= artwork.due {
                     let cached = current.cover.clone().or_else(|| previous_cover.clone());
                     artwork.pending = cover_jobs.send((artwork.generation, properties.clone(), cached)).is_ok();
                     if !artwork.pending { artwork.due = now + RETRY_DELAY; }

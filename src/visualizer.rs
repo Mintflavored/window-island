@@ -210,7 +210,8 @@ impl Visualizer {
             return self.draw_vortex(canvas, bounds, shift);
         }
         thread_local! {
-            static EFFECT: OnceCell<Option<RuntimeEffect>> = const { OnceCell::new() };
+            static EFFECTS: [OnceCell<Option<RuntimeEffect>>; Style::ALL.len()] =
+                const { [const { OnceCell::new() }; Style::ALL.len()] };
         }
         let color = |[r, g, b]: [f32; 3]| [r / 255.0, g / 255.0, b / 255.0, 0.0];
         let [bass, mids, highs] = visual_frequency_groups(&self.levels).map(peak);
@@ -229,14 +230,24 @@ impl Visualizer {
         ];
         let bytes: [u8; 160] = std::array::from_fn(|i| uniforms[i / 16][i / 4 % 4].to_ne_bytes()[i % 4]);
         let region = self.shader_region(bounds, shift);
-        let shader = EFFECT.with(|cache| runtime_shader(cache, include_str!("../assets/visualizer.sksl"),
-            "Visualizer", &bytes, Matrix::translate((bounds.left, bounds.center_y()))));
+        // Let SkSL eliminate other styles before the driver compiles each pipeline.
+        let preset = uniforms[0][3] as usize;
+        let shader = EFFECTS.with(|effects| {
+            let effect = effects[preset].get_or_init(|| {
+                let source = format!("const float preset = {preset}.0;\n{}", include_str!("../assets/visualizer.sksl"));
+                RuntimeEffect::make_for_shader(&source, None)
+                    .map_err(|error| crate::log_island_exit(&format!("Visualizer {preset}: {error}"), None)).ok()
+            }).as_ref()?;
+            effect.make_shader(skia_safe::Data::new_copy(&bytes), &[],
+                &Matrix::translate((bounds.left, bounds.center_y())))
+        });
         self.paint_shader(canvas, region, shader)
     }
 
     fn draw_vortex(&self, canvas: &Canvas, bounds: Rect, shift: f32) -> bool {
         thread_local! {
             static VORTEX: OnceCell<Option<RuntimeEffect>> = const { OnceCell::new() };
+            static VORTEX_LIGHT: OnceCell<Option<RuntimeEffect>> = const { OnceCell::new() };
         }
         let [phase, hit, _, _] = self.motion;
         let tint = |[r, g, b]: [f32; 3]| [r / 255.0, g / 255.0, b / 255.0, 0.0];
@@ -267,11 +278,16 @@ impl Visualizer {
             let radius = 0.64 + 0.021 * order + 0.117 * energy + 0.045 * hit;
             uniforms[13 + layer] = [span * drift.cos(), span * drift.sin(),
                 0.12 * (2.0 * phase + 1.24 * order).sin(), radius];
-            uniforms[22 + layer] = [energy, order, 0.0, 0.0];
+            uniforms[22 + layer] = [energy, order, 0.22 * order.sin(), 1.0 / radius];
         }
         let bytes: [u8; 496] = std::array::from_fn(|i| uniforms[i / 16][i / 4 % 4].to_ne_bytes()[i % 4]);
         let region = self.shader_region(bounds, shift);
-        let shader = VORTEX.with(|cache| runtime_shader(cache, include_str!("../assets/visualizer_vortex.sksl"),
+        let (effect, source) = if uniforms[1][3] > 0.5 {
+            (&VORTEX, concat!("const bool gpuDetail = true;\n", include_str!("../assets/visualizer_vortex.sksl")))
+        } else {
+            (&VORTEX_LIGHT, concat!("const bool gpuDetail = false;\n", include_str!("../assets/visualizer_vortex.sksl")))
+        };
+        let shader = effect.with(|cache| runtime_shader(cache, source,
             "Vortex", &bytes, Matrix::translate((bounds.left, bounds.center_y()))));
         self.paint_shader(canvas, region, shader)
     }
@@ -279,6 +295,7 @@ impl Visualizer {
     fn draw_membrane(&self, canvas: &Canvas, bounds: Rect, shift: f32) -> bool {
         thread_local! {
             static MEMBRANE: OnceCell<Option<RuntimeEffect>> = const { OnceCell::new() };
+            static MEMBRANE_LIGHT: OnceCell<Option<RuntimeEffect>> = const { OnceCell::new() };
         }
         let [phase, hit, _, _] = self.motion;
         let tint = |[r, g, b]: [f32; 3]| [r / 255.0, g / 255.0, b / 255.0, 0.0];
@@ -310,7 +327,12 @@ impl Visualizer {
         ];
         let bytes: [u8; 160] = std::array::from_fn(|i| uniforms[i / 16][i / 4 % 4].to_ne_bytes()[i % 4]);
         let region = self.shader_region(bounds, shift);
-        let shader = MEMBRANE.with(|cache| runtime_shader(cache, include_str!("../assets/visualizer_membrane.sksl"),
+        let (effect, source) = if uniforms[1][3] > 0.5 {
+            (&MEMBRANE, concat!("const int steps = 21;\n", include_str!("../assets/visualizer_membrane.sksl")))
+        } else {
+            (&MEMBRANE_LIGHT, concat!("const int steps = 18;\n", include_str!("../assets/visualizer_membrane.sksl")))
+        };
+        let shader = effect.with(|cache| runtime_shader(cache, source,
             "Membrane", &bytes, Matrix::translate((bounds.left, bounds.center_y()))));
         self.paint_shader(canvas, region, shader)
     }

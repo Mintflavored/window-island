@@ -32,7 +32,12 @@ $runtime = Get-ChildItem -LiteralPath (Join-Path $toolchain 'VC\Redist\MSVC') -D
 if (-not $runtime) { throw 'The redistributable Visual C++ runtime was not found.' }
 
 Push-Location $project
+$previousFpsSetupHash = $env:WINDOW_ISLAND_FPS_SETUP_SHA256
 try {
+    $presentMon = & (Join-Path $PSScriptRoot 'install-presentmon.ps1') -Directory (Join-Path $env:TEMP 'window-island-presentmon')
+    $fpsInstaller = & (Join-Path $PSScriptRoot 'build-fps-installer.ps1') -CompilerPath $CompilerPath `
+        -OutputDir (Join-Path $OutputDir 'fps-stage') -PresentMonExecutable $presentMon
+    $env:WINDOW_ISLAND_FPS_SETUP_SHA256 = (Get-FileHash -LiteralPath $fpsInstaller -Algorithm SHA256).Hash
     $exe = & (Join-Path $project 'build.ps1') -ForInstaller
     $metadata = cargo metadata --format-version 1 --locked --filter-platform x86_64-pc-windows-msvc | ConvertFrom-Json
     if ($LASTEXITCODE -ne 0) { throw 'Cargo metadata failed.' }
@@ -65,6 +70,7 @@ try {
     $sourceNotices = @{
         'Rust Skia bindings' = "https://raw.githubusercontent.com/rust-skia/rust-skia/$bindingsCommit/LICENSE"
         'Google Skia' = "https://raw.githubusercontent.com/rust-skia/skia/$skiaTag/LICENSE"
+        'Intel PresentMon 2.3.1' = 'https://raw.githubusercontent.com/GameTechDev/PresentMon/v2.3.1/LICENSE.txt'
     }
     foreach ($name in ($sourceNotices.Keys | Sort-Object)) {
         $uri = $sourceNotices[$name]
@@ -76,7 +82,7 @@ try {
     $airplay = & (Join-Path $PSScriptRoot 'stage-airplay.ps1')
     $firewallScript = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'configure-airplay-firewall.ps1'))
     $encodedFirewallScript = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($firewallScript))
-    & $CompilerPath "/DAirPlayFirewallScript=$encodedFirewallScript" "/DAppVersion=$version" "/DAppExecutable=$exe" "/DNotices=$notices" "/DRuntimeDir=$runtime" "/DAirPlayPayload=$airplay" "/O$OutputDir" (Join-Path $PSScriptRoot 'window-island.iss')
+    & $CompilerPath "/DAirPlayFirewallScript=$encodedFirewallScript" "/DAppVersion=$version" "/DAppExecutable=$exe" "/DNotices=$notices" "/DRuntimeDir=$runtime" "/DAirPlayPayload=$airplay" "/DPresentMonExecutable=$presentMon" "/DFpsInstaller=$fpsInstaller" "/O$OutputDir" (Join-Path $PSScriptRoot 'window-island.iss')
     if ($LASTEXITCODE -ne 0) { throw "Inno Setup failed ($LASTEXITCODE)." }
 
     $setup = Join-Path $OutputDir "WindowIsland-Setup-$version-x64.exe"
@@ -84,5 +90,6 @@ try {
     Set-Content -LiteralPath (Join-Path $OutputDir 'SHA256SUMS.txt') -Value "$hash  $(Split-Path -Leaf $setup)" -Encoding ascii
     Get-Item -LiteralPath $setup
 } finally {
+    $env:WINDOW_ISLAND_FPS_SETUP_SHA256 = $previousFpsSetupHash
     Pop-Location
 }

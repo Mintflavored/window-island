@@ -54,7 +54,7 @@ impl App {
             if let Some((request, result)) = &status.app_volume {
                 if *request > self.app_volume_seen {
                     self.app_volume_seen = *request;
-                    if !self.expanded {
+                    if !self.expanded && !self.shortcuts.hidden(quick_access::Shortcut::Volume) {
                         self.show_app_volume(result.clone(), now);
                     }
                 }
@@ -100,6 +100,11 @@ impl App {
                 downloads::Event::Completed(path) => path,
                 downloads::Event::PhoneFile(path) => {
                     if !self.shortcuts.hidden(quick_access::Shortcut::Files) {
+                        if show_download_banners && !(self.expanded && self.quick_view == Some(quick_access::Shortcut::Files)
+                            && !self.downloads_view)
+                        {
+                            self.pending_phone_file = Some(path.clone());
+                        }
                         self.add_file_to_shelf(path);
                     }
                     continue;
@@ -123,6 +128,7 @@ impl App {
         }
         if !show_download_banners {
             self.pending_downloads.clear();
+            self.pending_phone_file = None;
         }
         if let Some(feedback) = &mut self.compact_feedback {
             if let CompactFeedbackKind::Downloading(current) = &mut feedback.kind {
@@ -135,7 +141,7 @@ impl App {
         }
         if self.compact_feedback.as_ref().is_some_and(|feedback| {
             now >= feedback.expires || (!show_download_banners && matches!(feedback.kind,
-                CompactFeedbackKind::Download(_) | CompactFeedbackKind::Downloading(_)))
+                CompactFeedbackKind::Download(_) | CompactFeedbackKind::Downloading(_) | CompactFeedbackKind::PhoneFile(_)))
         }) {
             self.compact_feedback = None;
         }

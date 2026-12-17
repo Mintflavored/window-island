@@ -976,7 +976,7 @@ pub(super) struct Neck {
 }
 
 impl Neck {
-    fn geometry(island_bottom: f32, body: Rect, scale: f32, phase: f32) -> Option<Self> {
+    pub(super) fn geometry(island_bottom: f32, body: Rect, scale: f32, phase: f32) -> Option<Self> {
         if phase >= RETRACTED || body.bottom <= island_bottom {
             return None;
         }

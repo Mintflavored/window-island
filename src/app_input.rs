@@ -1,6 +1,128 @@
 use super::*;
 
 impl App {
+    fn handle_placement_press(&mut self, layout: &[(quick_access::Shortcut, Rect)], overflow: f32) {
+        let (previous, next, reset) = placement_header();
+        let pages = quick_access::Shortcut::ALL.len().div_ceil(PLACEMENT_PAGE_SIZE);
+        let picker = self.placement_picker.take();
+        if contains(previous, self.cursor) {
+            self.placement_page = self.placement_page.saturating_sub(1);
+        } else if contains(next, self.cursor) {
+            self.placement_page = (self.placement_page + 1).min(pages - 1);
+        } else if contains(reset, self.cursor) {
+            self.commit_placement(self.shortcuts.reset_placement(), quick_access::Shortcut::ALL.to_vec());
+            self.placement_page = 0;
+        } else if let Some((shortcut, _)) = layout.iter().find(|(_, rect)| contains(shortcut_preview_rect(*rect), self.cursor)) {
+            self.reorder_selected = Some(*shortcut);
+        } else if let Some((shortcut, tile)) = self.placement_row_at_cursor(overflow) {
+            if contains(placement_function_toggle(tile), self.cursor) {
+                self.toggle_island_feature(shortcut);
+            } else if picker == Some(shortcut) {
+                if let Some((place, _)) = placement_choices(tile, shortcut).find(|(_, rect)| contains(*rect, self.cursor)) {
+                    self.commit_placement(self.shortcuts.with_placement(shortcut, place), self.shortcut_order.clone());
+                }
+            } else if contains(placement_selector(tile), self.cursor) {
+                self.placement_picker = Some(shortcut);
+            }
+        } else if picker.is_none() {
+            return;
+        }
+        self.kick();
+    }
+
+    fn placement_row_at_cursor(&self, overflow: f32) -> Option<(quick_access::Shortcut, Rect)> {
+        quick_access::Shortcut::ALL.into_iter().skip(self.placement_page * PLACEMENT_PAGE_SIZE)
+            .take(PLACEMENT_PAGE_SIZE).enumerate().find_map(|(index, shortcut)| {
+                let tile = shortcut_setting_row(index, overflow);
+                contains(tile, self.cursor).then_some((shortcut, tile))
+            })
+    }
+
+    pub(super) fn finish_placement_drag(&mut self) {
+        let Some(source) = self.reorder_selected.take() else { return };
+        if !self.settings || !self.settings_placement_open { return; }
+        let (layout, _) = self.shortcut_layout();
+        let Some((destination, _)) = layout.iter().find(|(_, rect)| contains(shortcut_preview_rect(*rect), self.cursor)) else { return };
+        if source == *destination { return; }
+        let mut order = self.shortcut_order.clone();
+        if let (Some(a), Some(b)) = (order.iter().position(|&item| item == source),
+            order.iter().position(|item| item == destination))
+        {
+            order.swap(a, b);
+            self.commit_placement(self.shortcuts, order);
+        }
+    }
+
+    fn commit_placement(&mut self, shortcuts: quick_access::Shortcuts, order: Vec<quick_access::Shortcut>) {
+        if shortcuts.save_layout(&order) {
+            let refresh = !self.shortcuts.inline(quick_access::Shortcut::Windows)
+                && shortcuts.inline(quick_access::Shortcut::Windows);
+            self.shortcuts = shortcuts;
+            self.shortcut_order = order;
+            if refresh { self.refresh_windows(); }
+        } else {
+            self.search_status = Some(("Не удалось сохранить размещение".into(), Instant::now()));
+        }
+    }
+
+    fn toggle_island_feature(&mut self, shortcut: quick_access::Shortcut) {
+        let changed = self.shortcuts.toggle_enabled(shortcut);
+        if !changed {
+            self.search_status = Some(("Не удалось переключить функцию".into(), Instant::now()));
+        }
+        if changed && shortcut == quick_access::Shortcut::Volume
+            && self.shortcuts.hidden(shortcut)
+            && self.compact_feedback.as_ref().is_some_and(|feedback|
+                matches!(feedback.kind, CompactFeedbackKind::Volume(_)))
+        {
+            self.compact_feedback = None;
+        }
+        if changed && shortcut == quick_access::Shortcut::Notifications
+            && self.shortcuts.hidden(shortcut)
+        {
+            self.clear_notification_banner();
+        }
+        if changed && shortcut == quick_access::Shortcut::ScreenTranslate
+            && self.shortcuts.hidden(shortcut)
+        {
+            screen_translation::stop_live();
+        }
+        if changed && shortcut == quick_access::Shortcut::Discord {
+            if self.shortcuts.hidden(shortcut) {
+                self.discord_local = None;
+                self.discord_call = None;
+                self.discord = None;
+                self.discord_snapshot = None;
+            } else {
+                self.discord_local = Some(discord_local::Observer::start(
+                    self.search_proxy.clone(), self.search_tx.clone(),
+                ));
+            }
+        }
+        if changed && shortcut == quick_access::Shortcut::Clipboard {
+            let enabled = !self.shortcuts.hidden(shortcut);
+            self.clipboard_enabled.store(enabled, Ordering::Relaxed);
+            if !enabled { if let Ok(mut history) = self.clipboard_history.lock() { history.entries.clear(); } }
+        }
+        if changed
+            && shortcut == quick_access::Shortcut::ScreenMirror
+            && self.shortcuts.hidden(shortcut)
+        {
+            self.stop_airplay();
+        }
+        if changed
+            && shortcut == quick_access::Shortcut::Assistants
+            && self.shortcuts.hidden(shortcut)
+        {
+            if let Some((request, _)) = self.claude_pending.take() {
+                let _ = request.reply.send(None);
+            }
+        }
+        if changed && shortcut == quick_access::Shortcut::Windows && self.shortcuts.inline(shortcut) {
+            self.refresh_windows();
+        }
+    }
+
     pub(super) fn handle_left_press(&mut self, el: &ActiveEventLoop) {
         if !self.expanded && self.updates.hit.is_some_and(|rect| contains(rect, self.cursor)) {
             self.open_update();
@@ -42,6 +164,12 @@ impl App {
                         }
                         CompactFeedbackKind::Download(_) => {
                             self.show_downloads();
+                            return;
+                        }
+                        CompactFeedbackKind::PhoneFile(_) => {
+                            feedback.expires = now;
+                            self.expanded = true;
+                            self.activate_shortcut(quick_access::Shortcut::Files);
                             return;
                         }
                         _ => {}
@@ -169,26 +297,27 @@ impl App {
                 return;
             }
             self.close_codex_reply();
-            self.settings = !self.settings;
+            if self.settings && self.settings_placement_open {
+                self.settings_placement_open = false;
+                self.placement_picker = None;
+                self.reorder_selected = None;
+            } else {
+                self.settings = !self.settings;
+                self.settings_placement_open = false;
+                self.placement_picker = None;
+            }
             self.music_styles_open = false;
             self.devices_view = false;
             self.windows_view = false;
             self.quick_view = None;
-            if !self.settings && !self.shortcuts.has(quick_access::Shortcut::Windows) {
+            if !self.settings && self.shortcuts.inline(quick_access::Shortcut::Windows) {
                 self.refresh_windows();
             }
             self.finish_drag();
             self.kick();
         } else if y < HEADER_HEIGHT || !self.expanded {
-            self.expanded = !self.expanded;
-            if !self.expanded {
-                self.close_codex_reply();
-            }
-            if self.expanded && !self.shortcuts.has(quick_access::Shortcut::Windows) {
-                self.refresh_windows();
-            }
-            self.reduce = reduced_motion();
-            self.kick();
+            // Resolve the header click on release so a swipe never opens the panel.
+            self.swipe_start = Some(self.cursor);
         } else if self.expanded && self.opening.value >= 0.92 {
             let panel = self.panel();
             if self.devices_view {
@@ -306,8 +435,10 @@ impl App {
                         }
                     }
                 }
+            } else if self.settings && self.settings_placement_open {
+                let (layout, extra_rows_height) = self.shortcut_layout();
+                self.handle_placement_press(&layout, extra_rows_height);
             } else if self.settings {
-                let (settings_shortcuts, extra_rows_height) = self.shortcut_layout();
                 if contains(notifications_setting_row(), self.cursor) {
                     let enabled = !self.notifications_enabled;
                     if quick_access::set_notifications_enabled(enabled) {
@@ -379,98 +510,9 @@ impl App {
                             Some(("Не удалось изменить автозапуск".into(), Instant::now())),
                     }
                 } else if contains(placement_button(), self.cursor) {
-                    self.settings_placement_open = !self.settings_placement_open;
+                    self.settings_placement_open = true;
+                    self.placement_picker = None;
                     self.reorder_selected = None;
-                } else if let Some(shortcut) = settings_shortcuts.into_iter()
-                    .find_map(|(shortcut, rect)| (self.settings_placement_open
-                        && contains(shortcut_preview_rect(rect), self.cursor)).then_some(shortcut))
-                {
-                    if !self.shortcuts.has(shortcut) {
-                        self.reorder_selected = None;
-                        self.shortcuts.toggle(shortcut);
-                    } else if let Some(first) = self.reorder_selected.take() {
-                        if first != shortcut {
-                            let mut order = self.shortcut_order.clone();
-                            if let (Some(a), Some(b)) = (order.iter().position(|&s| s == first),
-                                order.iter().position(|&s| s == shortcut)) {
-                                order.swap(a, b);
-                                if quick_access::save_order(&order) { self.shortcut_order = order; }
-                                else { self.search_status = Some(("Не удалось сохранить порядок".into(), Instant::now())); }
-                            }
-                        }
-                    } else { self.reorder_selected = Some(shortcut); }
-                } else if let Some(shortcut) = quick_access::Shortcut::ALL
-                    .into_iter()
-                    .enumerate()
-                    .find_map(|(index, shortcut)| {
-                        (self.settings_placement_open
-                            && contains(shortcut_setting_row(index, extra_rows_height), self.cursor))
-                        .then_some(shortcut)
-                    })
-                {
-                    self.reorder_selected = None;
-                    let tile = shortcut_setting_row(
-                        quick_access::Shortcut::ALL
-                            .iter()
-                            .position(|&item| item == shortcut)
-                            .unwrap(),
-                        extra_rows_height,
-                    );
-                    if contains(shortcut_visibility_button(tile), self.cursor) {
-                        let changed = self.shortcuts.toggle_hidden(shortcut);
-                        if !changed {
-                            self.search_status = Some(("Не удалось изменить видимость функции".into(), Instant::now()));
-                        }
-                        if changed && shortcut == quick_access::Shortcut::Notifications
-                            && self.shortcuts.hidden(shortcut)
-                        {
-                            self.clear_notification_banner();
-                        }
-                        if changed && shortcut == quick_access::Shortcut::ScreenTranslate
-                            && self.shortcuts.hidden(shortcut)
-                        {
-                            screen_translation::stop_live();
-                        }
-                        if changed && shortcut == quick_access::Shortcut::Discord {
-                            if self.shortcuts.hidden(shortcut) {
-                                self.discord_local = None;
-                                self.discord_call = None;
-                                self.discord = None;
-                                self.discord_snapshot = None;
-                            } else {
-                                self.discord_local = Some(discord_local::Observer::start(
-                                    self.search_proxy.clone(), self.search_tx.clone(),
-                                ));
-                            }
-                        }
-                        if changed && shortcut == quick_access::Shortcut::Clipboard {
-                            let enabled = !self.shortcuts.hidden(shortcut);
-                            self.clipboard_enabled.store(enabled, Ordering::Relaxed);
-                            if !enabled { if let Ok(mut history) = self.clipboard_history.lock() { history.entries.clear(); } }
-                        }
-                        if changed
-                            && shortcut == quick_access::Shortcut::ScreenMirror
-                            && self.shortcuts.hidden(shortcut)
-                        {
-                            self.stop_airplay();
-                        }
-                        if changed
-                            && shortcut == quick_access::Shortcut::Assistants
-                            && self.shortcuts.hidden(shortcut)
-                        {
-                            if let Some((request, _)) = self.claude_pending.take() {
-                                let _ = request.reply.send(None);
-                            }
-                        }
-                    } else if contains(shortcut_quick_button(tile), self.cursor) {
-                        if !self.shortcuts.toggle_quick_access(shortcut) {
-                            self.search_status = Some(("Не удалось изменить быстрый доступ".into(), Instant::now()));
-                        } else if shortcut == quick_access::Shortcut::Windows
-                            && !self.shortcuts.in_quick_access(shortcut)
-                        {
-                            self.refresh_windows();
-                        }
-                    }
                 } else if contains(music_setting_rows().1, self.cursor) {
                     self.music_styles_open = true;
                 } else if contains(music_setting_rows().0, self.cursor) {
@@ -494,6 +536,31 @@ impl App {
             } else if let Some(view) = self.quick_view {
                 use quick_access::Shortcut;
                 match view {
+                    Shortcut::Performance => {
+                        let (toggle, previous, next) = performance::controls();
+                        let page_size = performance::WINDOWS_PER_PAGE;
+                        if contains(toggle, self.cursor) {
+                            self.performance.enabled = !self.performance.enabled;
+                        } else if contains(performance::service_button(), self.cursor)
+                            && !self.performance.service_installed
+                        {
+                            self.performance.setup_service(self.search_proxy.clone());
+                        } else if contains(previous, self.cursor) {
+                            self.page = self.page.saturating_sub(1);
+                        } else if contains(next, self.cursor) {
+                            self.page = (self.page + 1).min(self.performance.windows.len().div_ceil(page_size).saturating_sub(1));
+                        } else if let Some(window) = self.performance.windows.iter().copied()
+                            .skip(self.page * page_size).take(page_size).enumerate()
+                            .find_map(|(index, window)| contains(performance::window_row(index), self.cursor).then_some(window))
+                        {
+                            if valid_target(window, self.hwnd) {
+                                self.performance.select(window);
+                            } else {
+                                self.performance.windows = list_windows(self.hwnd);
+                                self.page = 0;
+                            }
+                        }
+                    }
                     Shortcut::ScreenTranslate => {
                         if let Some((mode, _, _)) = translation_buttons().into_iter()
                             .find(|&(_, rect, _)| contains(rect, self.cursor))

@@ -38,6 +38,8 @@ mod screen_translation;
 mod shelf;
 mod spotify;
 mod system_status;
+mod performance;
+mod fps_service;
 mod text_fallback;
 mod timers;
 
@@ -495,6 +497,7 @@ struct Motion {
 impl Motion {
     // Analytic critically damped spring; changing target preserves velocity.
     fn step(&mut self, target: f32, dt: f32, speed: f32, reduce: bool) {
+        if self.value == target && self.velocity == 0.0 { return; }
         let distance = self.value - target;
         let slope = self.velocity + speed * distance;
         let decay = (-speed * dt).exp();
@@ -628,8 +631,6 @@ enum Icon {
     Trash,
     Download,
     OpenExternal,
-    Eye,
-    EyeOff,
     More,
     Hourglass,
     Timer,
@@ -639,6 +640,7 @@ enum Icon {
     MusicMode,
     Brightness,
     Mixer,
+    Performance,
     Window,
     Lyrics,
     Spotify,
@@ -796,14 +798,41 @@ fn ocr_language_buttons() -> [(screen_ocr::LanguageChoice, Rect, &'static str); 
 fn placement_button() -> Rect {
     Rect::from_xywh(LEFT, SETTINGS_PLACEMENT_TOP, RIGHT - LEFT, BUTTON_SIZE)
 }
+const PLACEMENT_PAGE_SIZE: usize = 5;
+
+fn placement_header() -> (Rect, Rect, Rect) {
+    let reset = Rect::from_xywh(SETTINGS_RIGHT - 58.0, PANEL_TOP, 58.0, BUTTON_SIZE);
+    let next = button_rect(reset.left - CONTROL_GAP - BUTTON_SIZE, PANEL_TOP);
+    let previous = button_rect(next.left - BUTTON_SIZE - 34.0, PANEL_TOP);
+    (previous, next, reset)
+}
+
 fn shortcut_setting_row(index: usize, overflow: f32) -> Rect {
-    let gap = 8.0;
-    let width = (RIGHT - LEFT - 2.0 * SETTINGS_INSET - gap) / 2.0;
-    let x = LEFT + SETTINGS_INSET + (index % 2) as f32 * (width + gap);
-    let preview_rows = 1.0 + overflow / SHORTCUT_ROW_STEP;
-    let y = placement_button().bottom + 2.0 * CONTROL_GAP + (preview_rows - 1.0) * SHORTCUT_PREVIEW_STEP + BUTTON_SIZE
-        + (index / 2) as f32 * (PLACEMENT_ROW_HEIGHT + PLACEMENT_ROW_GAP);
-    Rect::from_xywh(x, y, width, PLACEMENT_ROW_HEIGHT)
+    let rows = overflow / SHORTCUT_ROW_STEP;
+    let y = shortcut_preview_rect(settings_button()).bottom + rows * SHORTCUT_PREVIEW_STEP + 10.0
+        + index as f32 * (PLACEMENT_ROW_HEIGHT + PLACEMENT_ROW_GAP);
+    Rect::from_xywh(LEFT + SETTINGS_INSET, y, RIGHT - LEFT - 2.0 * SETTINGS_INSET, PLACEMENT_ROW_HEIGHT)
+}
+
+fn placement_choices(tile: Rect, shortcut: quick_access::Shortcut) -> impl Iterator<Item = (quick_access::Placement, Rect)> {
+    use quick_access::Placement;
+    let choices: &[Placement] = if shortcut.supports_inline() {
+        &[Placement::Inline, Placement::Bar, Placement::More, Placement::Hidden]
+    } else {
+        &[Placement::Bar, Placement::More, Placement::Hidden]
+    };
+    let width = 46.0;
+    let start = placement_function_toggle(tile).left - CONTROL_GAP - width * choices.len() as f32;
+    choices.iter().copied().enumerate().map(move |(index, place)| {
+        (place, Rect::from_xywh(start + width * index as f32, tile.top, width - 2.0, tile.height()))
+    })
+}
+fn placement_function_toggle(tile: Rect) -> Rect {
+    Rect::from_xywh(tile.right - 40.0, tile.top, 40.0, tile.height())
+}
+fn placement_selector(tile: Rect) -> Rect {
+    Rect::from_xywh(placement_function_toggle(tile).left - CONTROL_GAP - 94.0,
+        tile.top, 94.0, tile.height())
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AssistantRequestRoute {
@@ -825,31 +854,25 @@ fn claude_request_route(
         AssistantRequestRoute::Queue
     }
 }
-fn placement_settings_bounds(open: bool, overflow: f32) -> Rect {
+fn placement_settings_bounds() -> Rect {
     let header = placement_button();
-    let bottom = if open {
-        shortcut_setting_row(quick_access::Shortcut::ALL.len() - 1, overflow).bottom
-    } else {
-        header.bottom
-    };
-    settings_group(header.top, bottom)
+    settings_group(header.top, header.bottom)
 }
+const SWIPE_HINT_HEIGHT: f32 = 22.0;
 fn settings_height(open: bool, overflow: f32) -> f32 {
-    placement_settings_bounds(open, overflow).bottom + PANEL_BOTTOM_PAD
+    if open {
+        shortcut_setting_row(PLACEMENT_PAGE_SIZE - 1, overflow).bottom + PANEL_BOTTOM_PAD
+    } else {
+        placement_settings_bounds().bottom + SWIPE_HINT_HEIGHT + PANEL_BOTTOM_PAD
+    }
 }
 fn shortcut_preview_rect(rect: Rect) -> Rect {
     let center = W as f32 / 2.0;
     let x = center + (rect.center_x() - center) * 0.90 - rect.width() / 2.0;
     let row = (rect.top - 7.0) / SHORTCUT_ROW_STEP;
     let y = row * SHORTCUT_PREVIEW_STEP;
-    Rect::from_xywh(x, placement_button().bottom + CONTROL_GAP + y, rect.width(), rect.height())
-}
-fn shortcut_quick_button(tile: Rect) -> Rect {
-    let eye = shortcut_visibility_button(tile);
-    Rect::from_xywh(eye.left - 24.0, tile.top, 24.0, tile.height())
-}
-fn shortcut_visibility_button(tile: Rect) -> Rect {
-    Rect::from_xywh(tile.right - BUTTON_SIZE, tile.top, BUTTON_SIZE, tile.height())
+    Rect::from_xywh(x, placement_header().0.bottom + CONTROL_GAP + 3.0 + y,
+        rect.width(), rect.height())
 }
 fn shortcut_positions(count: usize, clock_width: f32) -> (Vec<Rect>, usize, f32) {
     let center = W as f32 / 2.0;
@@ -898,24 +921,19 @@ fn more_tools_height(base: f32, count: usize, open: bool) -> f32 {
     bottom + PANEL_BOTTOM_PAD
 }
 fn secondary_shortcuts(shortcuts: quick_access::Shortcuts, notifications: bool) -> Vec<quick_access::Shortcut> {
-    use quick_access::Shortcut;
-    Shortcut::DEFAULT_QUICK.into_iter().filter(|&shortcut| {
-        !shortcuts.hidden(shortcut) && !shortcuts.in_quick_access(shortcut)
+    use quick_access::{Placement, Shortcut};
+    Shortcut::ALL.into_iter().filter(|&shortcut| {
+        !shortcuts.hidden(shortcut) && shortcuts.placement(shortcut) == Placement::More
             && (shortcut != Shortcut::Notifications || notifications)
     }).collect()
 }
 fn ordered_shortcuts(
     order: &[quick_access::Shortcut], shortcuts: quick_access::Shortcuts, notifications_enabled: bool,
 ) -> Vec<quick_access::Shortcut> {
-    use quick_access::Shortcut;
-    let visible = |shortcut| !shortcuts.hidden(shortcut) && shortcuts.in_quick_access(shortcut)
+    use quick_access::{Placement, Shortcut};
+    let visible = |shortcut| !shortcuts.hidden(shortcut) && shortcuts.placement(shortcut) == Placement::Bar
         && (shortcut != Shortcut::Notifications || notifications_enabled);
-    let mut actions: Vec<_> = order.iter().copied()
-        .filter(|&shortcut| shortcuts.has(shortcut) && visible(shortcut))
-        .collect();
-    actions.extend(Shortcut::DEFAULT_QUICK.into_iter()
-        .filter(|&shortcut| !shortcuts.has(shortcut) && visible(shortcut)));
-    actions
+    order.iter().copied().filter(|&shortcut| visible(shortcut)).collect()
 }
 
 fn header_message_width(rects: &[(quick_access::Shortcut, Rect)]) -> f32 {
@@ -937,6 +955,7 @@ fn shortcut_icon(shortcut: quick_access::Shortcut) -> Icon {
         quick_access::Shortcut::Volume => Icon::Speaker(65),
         quick_access::Shortcut::Brightness => Icon::Brightness,
         quick_access::Shortcut::Mixer => Icon::Mixer,
+        quick_access::Shortcut::Performance => Icon::Performance,
         quick_access::Shortcut::Windows => Icon::Window,
         quick_access::Shortcut::Lyrics => Icon::Lyrics,
         quick_access::Shortcut::Spotify => Icon::Spotify,
@@ -1091,6 +1110,7 @@ fn quick_height(view: quick_access::Shortcut, sessions: usize) -> f32 {
         quick_access::Shortcut::ScreenMirror => airplay_autostart_row().bottom + PANEL_BOTTOM_PAD,
         quick_access::Shortcut::Assistants => assistant_row(sessions.clamp(1, 2) - 1).bottom + PANEL_BOTTOM_PAD,
         quick_access::Shortcut::Clipboard | quick_access::Shortcut::Files => PANEL_TOP + 230.0,
+        quick_access::Shortcut::Performance => performance::panel_height(),
         _ => 174.0,
     }
 }
@@ -1158,15 +1178,13 @@ fn wrap_full_text(font: &Font, text: &str, width: f32, max_lines: usize) -> Opti
     let mut lines = Vec::new();
     let mut line = String::new();
     for word in text.split_whitespace() {
-        let candidate = if line.is_empty() {
-            word.to_owned()
-        } else {
-            format!("{} {}", line, word)
-        };
-        if text_fallback::width(font, &candidate) <= width {
-            line = candidate;
+        let previous = line.len();
+        if previous != 0 { line.push(' '); }
+        line.push_str(word);
+        if text_fallback::width(font, &line) <= width {
             continue;
         }
+        line.truncate(previous);
         if line.is_empty() {
             return None;
         }
@@ -1333,7 +1351,7 @@ fn matching_spotify_track(track: Option<&media::Track>, state: &spotify::State) 
     }
 }
 fn is_spotify_source(source: &str) -> bool {
-    source.to_ascii_lowercase().contains("spotify")
+    source.as_bytes().windows(7).any(|part| part.eq_ignore_ascii_case(b"spotify"))
 }
 fn spotify_track_matches(track: &media::Track, title: &str, artists: &[String]) -> bool {
     is_spotify_source(&track.source)
@@ -1507,9 +1525,11 @@ fn begin_button(
     let cx = (rect.left + rect.right) * 0.5;
     let cy = (rect.top + rect.bottom) * 0.5;
     canvas.save();
-    canvas.translate((cx, cy));
-    canvas.scale((scale, scale));
-    canvas.translate((-cx, -cy));
+    if scale != 1.0 {
+        canvas.translate((cx, cy));
+        canvas.scale((scale, scale));
+        canvas.translate((-cx, -cy));
+    }
     let base = if muted { SELECTED_BUTTON } else { [25, 27, 33] };
     let target = if muted { SELECTED_BUTTON_HOVER } else { [46, 52, 64] };
     let channel = |i: usize| {
@@ -1536,9 +1556,11 @@ fn begin_list_row(
     let cx = (rect.left + rect.right) * 0.5;
     let cy = (rect.top + rect.bottom) * 0.5;
     canvas.save();
-    canvas.translate((cx, cy));
-    canvas.scale((scale, scale));
-    canvas.translate((-cx, -cy));
+    if scale != 1.0 {
+        canvas.translate((cx, cy));
+        canvas.scale((scale, scale));
+        canvas.translate((-cx, -cy));
+    }
     let opacity = if selected {
         0.85 + 0.15 * hover
     } else {
@@ -1607,25 +1629,6 @@ fn animate_button_icon(
     }
 }
 
-fn draw_tray_button(
-    canvas: &skia_safe::Canvas, rect: Rect, icon: Icon, alpha: u8, hovered: bool,
-    animations: &mut ButtonAnimations,
-) {
-    let (hover, press) = animations.values(rect, hovered);
-    let emphasis = (hover + 0.6 * press).min(1.0);
-    if emphasis > 0.0 {
-        rounded(canvas, rect, 9.0, Color::from_argb(
-            (alpha as f32 * emphasis) as u8, 48, 48, 50,
-        ));
-    }
-    canvas.save();
-    let scale = 1.0 - 0.13 * press;
-    canvas.translate((rect.center_x(), rect.center_y()));
-    canvas.scale((scale, scale));
-    canvas.translate((-rect.center_x(), -rect.center_y()));
-    animate_button_icon(canvas, rect, icon, alpha, animations);
-    canvas.restore();
-}
 
 fn draw_save_morph(canvas: &skia_safe::Canvas, rect: Rect, alpha: u8, t: f32) {
     let mut paint = Paint::default();
@@ -1687,14 +1690,17 @@ fn compact_discord_icon(canvas: &skia_safe::Canvas, slot: Rect, alpha: u8) {
 }
 
 fn draw_button_icon(canvas: &skia_safe::Canvas, rect: Rect, icon: Icon, alpha: u8, scale: f32) {
+    if alpha == 0 { return; }
     let center = (
         (rect.left + rect.right) * 0.5,
         (rect.top + rect.bottom) * 0.5,
     );
     canvas.save();
-    canvas.translate(center);
-    canvas.scale((scale, scale));
-    canvas.translate((-center.0, -center.1));
+    if scale != 1.0 {
+        canvas.translate(center);
+        canvas.scale((scale, scale));
+        canvas.translate((-center.0, -center.1));
+    }
     let mut paint = Paint::default();
     paint.set_anti_alias(true);
     paint.set_stroke_width(1.6);
@@ -1815,22 +1821,6 @@ fn draw_button_icon(canvas: &skia_safe::Canvas, rect: Rect, icon: Icon, alpha: u
                 canvas.draw_circle((cx + dx, cy), 1.2, &paint);
             }
         }
-        Icon::Eye | Icon::EyeOff => {
-            let mut outline = Paint::default();
-            outline.set_anti_alias(true);
-            outline.set_style(skia_safe::PaintStyle::Stroke);
-            outline.set_stroke_width(1.6);
-            outline.set_color(Color::from_argb(alpha, 228, 234, 248));
-            let mut path = skia_safe::Path::new();
-            path.move_to((cx - 7.0, cy));
-            path.quad_to((cx, cy - 8.0), (cx + 7.0, cy));
-            path.quad_to((cx, cy + 8.0), (cx - 7.0, cy));
-            canvas.draw_path(&path, &outline);
-            canvas.draw_circle((cx, cy), 2.0, &outline);
-            if icon == Icon::EyeOff {
-                stroke(&[(-6.0, -7.0), (6.0, 7.0)]);
-            }
-        }
         Icon::Hourglass => {
             stroke(&[(-5.0, -7.0), (5.0, -7.0)]);
             stroke(&[(-5.0, 7.0), (5.0, 7.0)]);
@@ -1949,6 +1939,9 @@ fn draw_button_icon(canvas: &skia_safe::Canvas, rect: Rect, icon: Icon, alpha: u
             ] {
                 stroke(&[a, b]);
             }
+        }
+        Icon::Performance => {
+            stroke(&[(-7.0, 0.0), (-4.2, 0.0), (-2.0, -4.5), (1.1, 4.7), (3.4, -0.5), (7.0, -0.5)]);
         }
         Icon::Mixer => {
             for (x, y) in [(-5.0, -2.5), (0.0, 2.0), (5.0, -1.0)] {
@@ -2224,18 +2217,8 @@ fn lyric_lines(font: &Font, value: &str, width: f32) -> Vec<String> {
     if text_fallback::width(font, value) <= width {
         return vec![value.to_owned()];
     }
-    let mut end = 0;
-    let mut last_space = None;
-    for (index, ch) in value.char_indices() {
-        let next = index + ch.len_utf8();
-        if text_fallback::width(font, &value[..next]) > width {
-            break;
-        }
-        end = next;
-        if ch.is_whitespace() {
-            last_space = Some(index);
-        }
-    }
+    let end = fitting_prefix(value, |prefix| text_fallback::width(font, prefix) <= width);
+    let last_space = value[..end].rfind(char::is_whitespace);
     if end == 0 {
         return vec![fit_label(font, value, width)];
     }
@@ -2749,6 +2732,30 @@ impl SubtitleLayout {
         canvas.restore();
     }
 }
+// Find a UTF-8 boundary without allocating a table for the entire input.
+fn fitting_prefix(value: &str, fits: impl Fn(&str) -> bool) -> usize {
+    let mut low = 0;
+    let mut high = value.len();
+    while low < high {
+        let mid = value.ceil_char_boundary(low + (high - low).div_ceil(2));
+        if fits(&value[..mid]) {
+            low = mid;
+        } else {
+            high = value.floor_char_boundary(mid - 1);
+        }
+    }
+    low
+}
+
+#[test]
+fn prefix_search_never_splits_utf8() {
+    for text in ["", "abc", "あいう", "aЯ🌗漢字"] {
+        for limit in 0..=text.len() {
+            assert_eq!(fitting_prefix(text, |s| s.len() <= limit), text.floor_char_boundary(limit));
+        }
+    }
+}
+
 fn fit_label(font: &Font, value: &str, max: f32) -> String {
     if text_fallback::width(font, value) <= max {
         return value.to_owned();
@@ -2757,11 +2764,7 @@ fn fit_label(font: &Font, value: &str, max: f32) -> String {
     if ellipsis_width > max {
         return String::new();
     }
-    let boundaries: Vec<_> = value.char_indices().map(|(index, _)| index).collect();
-    let fits = boundaries.partition_point(|&end| {
-        text_fallback::width(font, &value[..end]) + ellipsis_width <= max
-    });
-    let end = boundaries.get(fits.saturating_sub(1)).copied().unwrap_or(0);
+    let end = fitting_prefix(value, |prefix| text_fallback::width(font, prefix) + ellipsis_width <= max);
     format!("{}…", value[..end].trim_end())
 }
 struct Row<'a> {
@@ -2993,6 +2996,7 @@ enum CompactFeedbackKind {
     Volume(Result<system_status::AppVolume, &'static str>),
     Download(std::path::PathBuf),
     Downloading(downloads::Transfer),
+    PhoneFile(std::path::PathBuf),
 }
 
 struct CompactFeedback {
@@ -3092,7 +3096,8 @@ impl CompactFeedback {
     fn width(&self) -> f32 {
         match self.kind {
             CompactFeedbackKind::Volume(_) => 356.0,
-            CompactFeedbackKind::Download(_) | CompactFeedbackKind::Downloading(_) => 380.0,
+            CompactFeedbackKind::Download(_) | CompactFeedbackKind::Downloading(_)
+                | CompactFeedbackKind::PhoneFile(_) => 380.0,
         }
     }
 }
@@ -3365,10 +3370,15 @@ fn draw_compact_feedback(
                 colors.tint(alpha, [190; 3]));
             canvas.restore();
         }
-        CompactFeedbackKind::Download(path) => {
+        CompactFeedbackKind::Download(path) | CompactFeedbackKind::PhoneFile(path) => {
             let mut caption_font = font.clone();
             caption_font.set_size(12.0);
-            draw_label(canvas, &caption_font, "Загрузка завершена", text_left, bounds.top + 23.0, secondary);
+            let caption = if matches!(feedback.kind, CompactFeedbackKind::PhoneFile(_)) {
+                "С iPhone"
+            } else {
+                "Загрузка завершена"
+            };
+            draw_label(canvas, &caption_font, caption, text_left, bounds.top + 23.0, secondary);
             let open = Rect::from_xywh(text_right - 23.0, bounds.center_y() - 11.5, 23.0, 23.0);
             draw_button_icon(canvas, open, Icon::Next, ink(0.72), 0.83);
             label.set_size(17.0);
@@ -3395,6 +3405,8 @@ struct App {
     expanded: bool,
     settings: bool,
     settings_placement_open: bool,
+    placement_picker: Option<quick_access::Shortcut>,
+    placement_page: usize,
     more_tools_open: bool,
     shortcut_order: Vec<quick_access::Shortcut>,
     reorder_selected: Option<quick_access::Shortcut>,
@@ -3425,6 +3437,7 @@ struct App {
     focus_hit: Option<Rect>,
     focus_options_open: bool,
     quick_view: Option<quick_access::Shortcut>,
+    performance: performance::Overlay,
     shortcuts: quick_access::Shortcuts,
     clipboard_history: std::sync::Arc<std::sync::Mutex<shelf::History>>,
     clipboard_enabled: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -3439,6 +3452,10 @@ struct App {
     file_hover_visibility: Motion,
     file_visibility: Motion,
     file_press: Option<(f64, f64)>,
+    swipe_start: Option<(f64, f64)>,
+    tucked: bool,
+    grip_presented: bool,
+    tuck: Motion,
     right_pressed_inside: bool,
     windows: Vec<H>,
     window_page: usize,
@@ -3488,7 +3505,7 @@ struct App {
     lyrics_requested: Option<lyrics::Query>,
     lyrics_data: Option<lyrics::ResultSet>,
     lyrics_amll_requested: Option<String>,
-    lyrics_retry: Option<(Instant, lyrics::Request)>,
+    lyrics_retry: [Option<(Instant, lyrics::Request)>; 2],
     lyrics_attempts: [u8; 2],
     lyrics_transition: LyricTransition,
     lyric_masks: [visualizer::LyricMask; 2],
@@ -3517,6 +3534,7 @@ struct App {
     active_downloads: Vec<downloads::Transfer>,
     recent_downloads: Vec<std::path::PathBuf>,
     pending_downloads: std::collections::VecDeque<std::path::PathBuf>,
+    pending_phone_file: Option<std::path::PathBuf>,
     downloads_view: bool,
     airplay: Option<airplay::Receiver>,
     mirror_observer: Option<airplay_window::Observer>,
@@ -3591,6 +3609,8 @@ impl App {
             expanded: false,
             settings: false,
             settings_placement_open: false,
+            placement_picker: None,
+            placement_page: 0,
             more_tools_open: false,
             shortcut_order: quick_access::load_order(),
             reorder_selected: None,
@@ -3621,6 +3641,7 @@ impl App {
             focus_hit: None,
             focus_options_open: false,
             quick_view: None,
+            performance: performance::Overlay::default(),
             shortcuts,
             clipboard_history: Default::default(),
             clipboard_enabled,
@@ -3635,6 +3656,10 @@ impl App {
             file_hover_visibility: Motion::default(),
             file_visibility: Motion::default(),
             file_press: None,
+            swipe_start: None,
+            tucked: false,
+            grip_presented: false,
+            tuck: Motion::default(),
             right_pressed_inside: false,
             windows: Vec::new(),
             window_page: 0,
@@ -3687,7 +3712,7 @@ impl App {
             lyrics_requested: None,
             lyrics_data: None,
             lyrics_amll_requested: None,
-            lyrics_retry: None,
+            lyrics_retry: [None, None],
             lyrics_attempts: [0; 2],
             lyrics_transition: LyricTransition::default(),
             lyric_masks: Default::default(),
@@ -3718,6 +3743,7 @@ impl App {
             active_downloads: Vec::new(),
             recent_downloads: Vec::new(),
             pending_downloads: std::collections::VecDeque::new(),
+            pending_phone_file: None,
             downloads_view: false,
             airplay: None,
             mirror_observer: None,
@@ -4073,6 +4099,9 @@ impl App {
                 CompactFeedbackKind::Download(path) if now < previous.expires => {
                     self.pending_downloads.push_front(path);
                 }
+                CompactFeedbackKind::PhoneFile(path) if now < previous.expires && self.pending_phone_file.is_none() => {
+                    self.pending_phone_file = Some(path);
+                }
                 _ => {}
             }
         }
@@ -4274,6 +4303,14 @@ impl App {
             self.downloads_view = false;
         }
         match shortcut {
+            Shortcut::Performance => {
+                self.performance.service_installed = fps_service::installed();
+                self.performance.windows = list_windows(self.hwnd);
+                self.page = self.performance.window.and_then(|selected| {
+                    self.performance.windows.iter().position(|&window| window == selected)
+                }).unwrap_or(0) / performance::WINDOWS_PER_PAGE;
+                self.quick_view = Some(shortcut);
+            }
             Shortcut::Search | Shortcut::ScreenText => {
                 let mode = match shortcut {
                     Shortcut::ScreenText => screen_search::Mode::Text(self.ocr_language),
@@ -4385,6 +4422,8 @@ impl App {
             quick_access::Shortcut::Lyrics | quick_access::Shortcut::Spotify => {
                 self.settings = true;
                 self.music_styles_open = false;
+                self.settings_placement_open = false;
+                self.placement_picker = None;
             }
             _ => {
                 self.quick_view = Some(shortcut);
@@ -4398,10 +4437,10 @@ impl App {
         Panel {
             brightness: !self.shortcuts.hidden(Shortcut::Brightness)
                 && self.status.brightness.is_some()
-                && (!self.shortcuts.has(Shortcut::Brightness)
+                && (self.shortcuts.inline(Shortcut::Brightness)
                     || self.quick_view == Some(Shortcut::Brightness)),
             sessions: if !self.shortcuts.hidden(Shortcut::Mixer)
-                && (!self.shortcuts.has(Shortcut::Mixer)
+                && (self.shortcuts.inline(Shortcut::Mixer)
                     || self.quick_view == Some(Shortcut::Mixer))
             {
                 self.status.sessions.len()
@@ -4410,16 +4449,15 @@ impl App {
             },
             media: !self.shortcuts.hidden(Shortcut::Music)
                 && self.playback.track.is_some()
-                && (!self.shortcuts.has(Shortcut::Music)
+                && (self.shortcuts.inline(Shortcut::Music)
                     || self.quick_view == Some(Shortcut::Music)),
             master: !self.shortcuts.hidden(Shortcut::Volume)
-                && (!self.shortcuts.has(Shortcut::Volume)
+                && (self.shortcuts.inline(Shortcut::Volume)
                     || self.quick_view == Some(Shortcut::Volume)),
             mixer_visible: !self.shortcuts.hidden(Shortcut::Mixer)
-                && (!self.shortcuts.has(Shortcut::Mixer)
+                && (self.shortcuts.inline(Shortcut::Mixer)
                     || self.quick_view == Some(Shortcut::Mixer)),
-            inline_windows: !self.shortcuts.hidden(Shortcut::Windows)
-                && !self.shortcuts.has(Shortcut::Windows)
+            inline_windows: self.shortcuts.inline(Shortcut::Windows)
                 && self.quick_view.is_none(),
             windows_count: self.windows.len(),
             shortcut_offset: if self.quick_view.is_none() {
@@ -4492,10 +4530,9 @@ impl App {
         }
     }
     fn kick(&mut self) {
-        if !self.moving {
-            self.last = Instant::now() - self.frame;
+        if let Some(window) = &self.window {
+            window.request_redraw();
         }
-        self.window.as_ref().unwrap().request_redraw();
     }
     fn set_music_mode(&mut self, style: Option<MusicStyle>) {
         if save_music_mode(style).is_ok() {
@@ -4526,6 +4563,7 @@ impl App {
         match renderer {
             Ok(renderer) => {
                 self.gpu = Some(renderer);
+                self.grip_presented = false;
                 self.renderer_retry = None;
                 true
             }
@@ -4541,6 +4579,7 @@ impl App {
 
     fn sync_display(&mut self) {
         self.display_dirty = false;
+        self.reduce = reduced_motion();
         let Some(window) = self.window.as_ref() else { return };
         let Some(monitor) = window.current_monitor().or_else(|| window.primary_monitor()) else {
             return;
@@ -4553,12 +4592,14 @@ impl App {
         if window.inner_size() != layout.size {
             let _ = window.request_inner_size(layout.size);
         }
-        if window.outer_position().ok() != Some(layout.position) {
-            window.set_outer_position(layout.position);
+        let position = layout.tucked_position(self.tuck.value);
+        if window.outer_position().ok() != Some(position) {
+            window.set_outer_position(position);
         }
         if changed {
             let resize = self.display.size != layout.size;
             self.display = layout;
+            self.grip_presented = false;
             self.window_region = None;
             self.cursor = (-1000.0, -1000.0);
             if resize {
@@ -4649,6 +4690,13 @@ fn main() {
     }
     let mut args = std::env::args().skip(1);
     let command = args.next();
+    if command.as_deref() == Some("--setup-fps-service") {
+        if let Err(error) = fps_service::install() {
+            log_island_exit(&error.to_string(), None);
+            std::process::exit(1);
+        }
+        return;
+    }
     if command.as_deref() == Some("--apply-release") {
         if let Some((id, pid)) = args.next().zip(args.next().and_then(|value| value.parse::<u32>().ok())) {
             if let Err(error) = updates::apply_release(&id, pid) {

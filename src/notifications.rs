@@ -208,10 +208,15 @@ pub fn start(
         let mut last_snapshot: Option<Vec<Item>> = None;
         let mut last_access: Option<bool> = None;
         loop {
-            let command = match inputs.recv_timeout(Duration::from_secs(2)) {
-                Ok(command) => Some(command),
-                Err(mpsc::RecvTimeoutError::Timeout) => None,
-                Err(mpsc::RecvTimeoutError::Disconnected) => return,
+            let command = if identity && monitor_enabled {
+                match inputs.recv_timeout(Duration::from_secs(2)) {
+                    Ok(command) => Some(command),
+                    Err(mpsc::RecvTimeoutError::Timeout) => None,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                }
+            } else {
+                let Ok(command) = inputs.recv() else { return };
+                Some(command)
             };
             // Assistant requests do not depend on Windows notification access.
             let command = match command {
@@ -377,6 +382,7 @@ pub fn start(
             let mut current = HashSet::new();
             let mut current_codex = HashSet::new();
             let mut snapshot = Vec::new();
+            let toast_key = KnownNotificationBindings::ToastGeneric().ok();
             for item in items {
                 let Ok(id) = item.Id() else {
                     continue;
@@ -401,31 +407,24 @@ pub fn start(
                     .Notification()
                     .ok()
                     .and_then(|n| n.Visual().ok())
-                    .and_then(|v| {
-                        KnownNotificationBindings::ToastGeneric()
-                            .ok()
-                            .and_then(|key| v.GetBinding(&key).ok())
-                    })
+                    .and_then(|v| v.GetBinding(toast_key.as_ref()?).ok())
                 else {
                     continue;
                 };
                 let Ok(texts) = binding.GetTextElements() else {
                     continue;
                 };
-                let texts: Vec<String> = texts
+                let mut texts = texts
                     .into_iter()
                     .filter_map(|v| v.Text().ok().map(|s| s.to_string()))
-                    .filter(|s| !s.trim().is_empty())
-                    .collect();
-                if texts.is_empty() {
-                    continue;
-                }
+                    .filter(|s| !s.trim().is_empty());
+                let Some(title) = texts.next() else { continue };
                 let item = Item {
                     id,
                     created_at: timestamp,
                     app_id,
-                    title: texts[0].clone(),
-                    body: texts.get(1).cloned().unwrap_or_default(),
+                    title,
+                    body: texts.next().unwrap_or_default(),
                 };
                 if is_new {
                     diagnostic("new notification accepted");
@@ -434,14 +433,10 @@ pub fn start(
                     }
                     let _ = proxy.send_event(());
                 }
-                snapshot.push((timestamp, id, item));
+                snapshot.push(item);
             }
-            snapshot.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
-            let snapshot: Vec<Item> = snapshot
-                .into_iter()
-                .take(100)
-                .map(|(_, _, item)| item)
-                .collect();
+            snapshot.sort_unstable_by_key(|item| std::cmp::Reverse((item.created_at, item.id)));
+            snapshot.truncate(100);
             if last_snapshot.as_ref() != Some(&snapshot) {
                 diagnostic(&format!(
                     "notification list updated count={}",

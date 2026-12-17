@@ -177,7 +177,7 @@ impl Receiver {
         let pin = 1000 + (u32::from_le_bytes(entropy) % 9000) as u16;
         let pin_arg = pin.to_string();
         let ports = port.to_string();
-        let job = receiver_job()?;
+        let job = kill_on_close_job()?;
         let identity_path = state.join("device-id.txt");
         let saved_id = fs::read_to_string(&identity_path).ok()
             .and_then(|id| normalized_device_id(id.trim()));
@@ -286,7 +286,7 @@ impl Drop for Receiver {
     }
 }
 
-fn receiver_job() -> io::Result<OwnedHandle> {
+pub(super) fn kill_on_close_job() -> io::Result<OwnedHandle> {
     let handle = unsafe { CreateJobObjectW(None, PCWSTR::null()) }.map_err(io::Error::other)?;
     let handle = unsafe { OwnedHandle::from_raw_handle(handle.0) };
     let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();

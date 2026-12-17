@@ -164,8 +164,31 @@ pub fn start(
         }
     });
 }
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct FileIcon { pub width: i32, pub height: i32, pub pixels: Vec<u8> }
+#[derive(Default)]
+struct IconCache(std::collections::VecDeque<(PathBuf, std::time::SystemTime, u64, FileIcon)>);
+
+impl IconCache {
+    fn get(&mut self, path: &std::path::Path) -> Option<FileIcon> {
+        let stamp = std::fs::metadata(path).ok().and_then(|m| Some((m.modified().ok()?, m.len())));
+        let Some((modified, len)) = stamp else { return load_file_icon(path) };
+        if let Some(index) = self.0.iter().position(|entry| entry.0 == path) {
+            let entry = self.0.remove(index)?;
+            if entry.1 == modified && entry.2 == len {
+                self.0.push_front(entry);
+                return Some(self.0.front()?.3.clone());
+            }
+        }
+        let icon = load_file_icon(path)?;
+        // Bound cached pixels to 64 KiB per loader.
+        if icon.pixels.len() <= 64 * 64 * 4 {
+            if self.0.len() >= 4 { self.0.pop_back(); }
+            self.0.push_front((path.to_owned(), modified, len, icon.clone()));
+        }
+        Some(icon)
+    }
+}
 fn load_file_icon(path: &std::path::Path) -> Option<FileIcon> {
     use std::os::windows::ffi::OsStrExt;
     use windows::core::PCWSTR;
@@ -211,9 +234,10 @@ pub fn start_icon_loader(proxy: EventLoopProxy<()>) -> IconLoader {
     thread::spawn(move || {
         use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
         let initialized = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
+        let mut cache = IconCache::default();
         while let Ok(mut path) = request_rx.recv() {
             while let Ok(newer) = request_rx.try_recv() { path = newer; }
-            let icon = if initialized { load_file_icon(&path) } else { None };
+            let icon = if initialized { cache.get(&path) } else { None };
             if result_tx.send((path, icon)).is_err() { break; }
             let _ = proxy.send_event(());
         }
@@ -360,5 +384,14 @@ pub(crate) fn benchmark_file_icons(paths: &[PathBuf]) {
     for path in paths {
         std::hint::black_box(load_file_icon(path));
     }
+    std::hint::black_box(file_payload(paths));
+}
+
+#[cfg(test)]
+pub(crate) fn benchmark_cached_file_icons(paths: &[PathBuf]) {
+    thread_local! { static CACHE: std::cell::RefCell<IconCache> = Default::default(); }
+    CACHE.with_borrow_mut(|cache| {
+        for path in paths { std::hint::black_box(cache.get(path)); }
+    });
     std::hint::black_box(file_payload(paths));
 }

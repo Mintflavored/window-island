@@ -206,6 +206,17 @@ fn update_pending(
     folder: Folder,
 ) {
     pending.retain(|path, _| current.contains_key(path));
+    if folder == Folder::Downloads {
+        // A browser can replace an existing destination without a gap between snapshots.
+        for partial in previous.keys().filter(|path| !current.contains_key(*path)) {
+            let Some(path) = transfer_destination(partial) else { continue };
+            if let Some(&stamp) = current.get(&path) {
+                if folder.accepts(&path) && previous.get(&path) != Some(&stamp) {
+                    pending.insert(path, Pending { stamp, since: now });
+                }
+            }
+        }
+    }
     for (path, &stamp) in current {
         if !folder.accepts(path) {
             continue;
@@ -216,6 +227,7 @@ fn update_pending(
             }
         } else if !previous.contains_key(path)
             || (folder == Folder::PhoneInbox && previous.get(path) != Some(&stamp))
+            || (stamp.bytes > 0 && previous.get(path).is_some_and(|old| old.bytes == 0))
         {
             pending.insert(path.clone(), Pending { stamp, since: now });
         }
@@ -313,17 +325,23 @@ fn watch(folder: &Path, kind: Folder, mut publish: impl FnMut(Event) -> bool) ->
         let mut active = HashMap::new();
         let mut last_transfers: Vec<Transfer> = Vec::new();
         let mut confirming = false;
+        let mut next_scan = Instant::now();
         loop {
             // Wake once to confirm real data even if the connection has paused.
             let timeout = if pending.is_empty() && !confirming { u32::MAX } else { 550 };
             let result = unsafe { WaitForSingleObject(watcher, timeout) };
             if result == WAIT_OBJECT_0 {
+                // File writes can signal every few milliseconds. Rearm after
+                // coalescing so writes during the snapshot still trigger a scan.
+                let wait = next_scan.saturating_duration_since(Instant::now());
+                if !wait.is_zero() { thread::sleep(wait); }
                 if unsafe { FindNextChangeNotification(watcher) }.is_err() {
                     break;
                 }
             } else if result != WAIT_TIMEOUT {
                 break;
             }
+            next_scan = Instant::now() + Duration::from_millis(80);
             let Some(current) = snapshot(folder) else {
                 break;
             };
@@ -353,15 +371,14 @@ fn watch(folder: &Path, kind: Folder, mut publish: impl FnMut(Event) -> bool) ->
                 }
             }
             // Stale placeholders can linger after an interrupted download.
+            let mut finished = Vec::new();
             pending.retain(|path, candidate| {
+                if ready(path, candidate, now, kind) {
+                    finished.push((candidate.stamp.modified, path.clone()));
+                    return true;
+                }
                 now.duration_since(candidate.since) < Duration::from_secs(120)
-                    || ready(path, candidate, now, kind)
             });
-            let mut finished: Vec<_> = pending
-                .iter()
-                .filter(|(path, candidate)| ready(path, candidate, now, kind))
-                .map(|(path, candidate)| (candidate.stamp.modified, path.clone()))
-                .collect();
             finished.sort_unstable();
             for (_, path) in finished {
                 let Some(candidate) = pending.remove(&path) else { continue };
@@ -408,6 +425,27 @@ pub fn show_in_folder(path: &Path) -> bool {
 mod tests {
     use super::*;
     use std::time::SystemTime;
+
+    #[test]
+    fn replacing_download_is_distinct_from_cancel_and_ordinary_edit() {
+        let path = PathBuf::from("music.zip");
+        let old = Stamp { bytes: 42, modified: 1 };
+        let new = Stamp { bytes: 42, modified: 2 };
+        let before = HashMap::from([(path.clone(), old), (PathBuf::from("music.zip.crdownload"), new)]);
+        let canceled = HashMap::from([(path.clone(), old)]);
+        let after = HashMap::from([(path.clone(), new)]);
+        let mut pending = HashMap::new();
+        let now = Instant::now();
+        update_pending(&before, &canceled, &mut pending, now, Folder::Downloads);
+        update_pending(&canceled, &after, &mut pending, now, Folder::Downloads);
+        assert!(pending.is_empty());
+        update_pending(&before, &after, &mut pending, now, Folder::Downloads);
+        assert_eq!(pending[&path].stamp.modified, 2);
+        pending.clear();
+        let empty = HashMap::from([(path.clone(), Stamp { bytes: 0, ..old })]);
+        update_pending(&empty, &after, &mut pending, now, Folder::Downloads);
+        assert!(pending.contains_key(&path));
+    }
 
     #[test]
     fn reports_changed_browser_transfers_without_reporting_stale_temporary_files() {

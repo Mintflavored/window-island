@@ -1,5 +1,19 @@
 use super::*;
 
+fn swipe_up(start: (f64, f64), end: (f64, f64)) -> bool {
+    let up = start.1 - end.1;
+    up >= 16.0 && up > (end.0 - start.0).abs() * 1.2
+}
+
+#[test]
+fn swipe_distinguishes_click_diagonal_and_upward_drag() {
+    let start = (240.0, 22.0);
+    assert!(swipe_up(start, (246.0, -10.0)));
+    assert!(!swipe_up(start, (241.0, 19.0)));
+    assert!(!swipe_up(start, (278.0, 0.0)));
+    assert!(!swipe_up(start, (240.0, 55.0)));
+}
+
 impl ApplicationHandler for App {
     fn resumed(&mut self, el: &ActiveEventLoop) {
         if self.window.is_some() {
@@ -135,12 +149,14 @@ impl ApplicationHandler for App {
                 }
                 if self.drag.is_some() {
                     self.set_drag_value(false);
-                } else if (self.expanded || self.download_banner_hit.is_some() || self.updates.hit.is_some())
+                } else if self.reorder_selected.is_some()
+                    || (self.expanded || self.download_banner_hit.is_some() || self.updates.hit.is_some())
                     && self.hover_regions.changed(previous, self.cursor)
                 {
                     self.hover_dirty = true;
                 }
             }
+            WindowEvent::MouseWheel { .. } if self.tucked || self.tuck.value > 0.0 => {}
             WindowEvent::MouseWheel { delta, .. }
                 if !self.expanded && self.opening.value < 0.10 && !self.file_hover
                     && !self.shortcuts.hidden(quick_access::Shortcut::Volume)
@@ -224,19 +240,49 @@ impl ApplicationHandler for App {
                 button: MouseButton::Left,
                 ..
             } => {
-                self.handle_left_press(el);
+                self.swipe_start = None;
+                self.reorder_selected = None;
+                if self.tucked {
+                    self.tucked = false;
+                    self.kick();
+                } else if self.tuck.value == 0.0 {
+                    self.handle_left_press(el);
+                }
             }
             WindowEvent::MouseInput {
                 state: ElementState::Released,
                 button: MouseButton::Left,
                 ..
             } => {
+                if let Some(start) = self.swipe_start.take() {
+                    // The cursor can leave the rounded region before button-up.
+                    let mut point = WinPoint { x: 0, y: 0 };
+                    let end = if unsafe { GetCursorPos(&mut point) } != 0 {
+                        self.display.logical_position(winit::dpi::PhysicalPosition::new(
+                            f64::from(point.x - self.display.position.x),
+                            f64::from(point.y - self.display.position.y),
+                        ))
+                    } else { self.cursor };
+                    if swipe_up(start, end) {
+                        self.tucked = true;
+                        self.expanded = false;
+                        self.hovered = false;
+                    } else if (start.0 - end.0).hypot(start.1 - end.1) < 10.0 {
+                        self.expanded = !self.expanded;
+                        if self.expanded && self.shortcuts.inline(quick_access::Shortcut::Windows) {
+                            self.refresh_windows();
+                        }
+                    }
+                    if !self.expanded { self.close_codex_reply(); }
+                    self.reduce = reduced_motion();
+                }
                 if self.file_press.take().is_some() {
                     self.settings = false; self.windows_view = false; self.devices_view = false;
                     self.quick_view = Some(quick_access::Shortcut::Files);
                     self.downloads_view = false;
                     self.expanded = true; self.page = 0;
                 }
+                self.finish_placement_drag();
                 self.buttons.release();
                 self.finish_drag();
                 self.kick();
@@ -335,7 +381,7 @@ impl ApplicationHandler for App {
                     self.windows_view = false;
                     self.devices_view = false;
                     self.quick_view = None;
-                    if !self.shortcuts.has(quick_access::Shortcut::Windows) {
+                    if self.shortcuts.inline(quick_access::Shortcut::Windows) {
                         self.refresh_windows();
                     }
                 } else {
@@ -345,6 +391,7 @@ impl ApplicationHandler for App {
                 self.kick();
             }
             WindowEvent::Focused(false) => {
+                self.swipe_start = None;
                 self.right_pressed_inside = false;
                 self.timer_edit = None;
                 self.codex_editing = false;
@@ -372,7 +419,6 @@ impl ApplicationHandler for App {
             el.exit();
             return;
         }
-        let now = if self.warm_gpu_panel_if_idle(now) { Instant::now() } else { now };
         if let Some(w) = &self.window {
             if let Some(retry) = self.renderer_retry {
                 if now >= retry {
@@ -382,9 +428,14 @@ impl ApplicationHandler for App {
                 return;
             }
             let order_deadline = self.last_visibility_check.unwrap_or(now) + interval;
-            let schedule = self.frame_schedule(now, order_deadline);
+            let mut schedule = self.frame_schedule(now, order_deadline);
+            if !schedule.redraw && self.warm_gpu_panel_if_idle(now) {
+                schedule = self.frame_schedule(Instant::now(), order_deadline);
+            }
             if schedule.redraw {
-                w.request_redraw();
+                if let Some(w) = &self.window {
+                    w.request_redraw();
+                }
             }
             el.set_control_flow(ControlFlow::WaitUntil(schedule.wake_at));
         }
@@ -398,6 +449,9 @@ struct FrameSchedule {
 
 impl App {
     fn frame_delay(&self, now: Instant) -> Duration {
+        if self.tucked && self.tuck.value == 1.0 && self.mirror_reveal.is_none() {
+            return Duration::from_secs(1);
+        }
         let playing = !self.reduce && self.playback.track.as_ref().is_some_and(|track| track.playing);
         let compact_playback = !self.expanded && playing;
         let download_animating = !self.expanded && !self.reduce && !self.file_hover
@@ -430,12 +484,12 @@ impl App {
 
     fn frame_schedule(&self, now: Instant, order_deadline: Instant) -> FrameSchedule {
         let delay = self.frame_delay(now);
-        let feedback = self.compact_feedback.as_ref()
+        let feedback = self.compact_feedback.as_ref().filter(|_| !self.tucked)
             .map(|feedback| feedback.next_frame_at(self.last, self.reduce));
         let deadline = [
             self.playback.cover_wait_until,
             self.lyrics_track_hold_until,
-            self.lyrics_retry.as_ref().map(|(retry, _)| *retry),
+            self.lyrics_retry.iter().flatten().map(|(retry, _)| *retry).min(),
             self.next_lyric_at,
             feedback,
         ].into_iter().flatten().fold(self.last + delay, Instant::min);
@@ -445,7 +499,7 @@ impl App {
         let wake_at = [
             self.updates.deadline().filter(|due| *due > now),
             self.airplay_check_at,
-            self.panel_warm_deadline(),
+            self.panel_warm_deadline().filter(|due| !redraw || *due > now),
         ].into_iter().flatten().fold(frame_wake.min(order_deadline), Instant::min);
         FrameSchedule { redraw, wake_at }
     }

@@ -48,21 +48,21 @@ impl Tiles {
         size: (i32, i32),
         visible: &[screen_ocr::TextLine],
     ) -> Option<Vec<u8>> {
-        let mut keys = HashSet::new();
+        let mut keys = HashSet::with_capacity(visible.len());
         let ordered: Vec<_> = visible
             .iter()
             .filter_map(|line| {
                 let rect = TileRect::new(line.bounds, size)?;
-                keys.insert((rect, line.text.as_str())).then_some(TileKey {
+                keys.insert((rect, line.text.as_str())).then(|| TileKey {
                     rect,
                     text: line.text.clone(),
                 })
             })
             .collect();
 
-        let mut packet = vec![b'P'];
+        let mut packet = Vec::with_capacity(5 + ordered.len() * 8);
+        packet.push(b'P');
         packet.extend_from_slice(&i32::try_from(ordered.len()).ok()?.to_le_bytes());
-        let manager = FontMgr::default();
         let mut font = None;
         let mut next = HashMap::with_capacity(ordered.len());
         for key in ordered {
@@ -78,7 +78,7 @@ impl Tiles {
             let rect = key.rect;
             let typeface = match &font {
                 Some(typeface) => typeface,
-                None => font.insert(manager.match_family_style("Segoe UI", FontStyle::normal())?),
+                None => font.insert(FontMgr::default().match_family_style("Segoe UI", FontStyle::normal())?),
             };
             let mut surface =
                 skia_safe::surfaces::raster_n32_premul((rect.width(), rect.height()))?;

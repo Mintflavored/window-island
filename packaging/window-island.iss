@@ -36,6 +36,13 @@ Name: "russian"; MessagesFile: "compiler:Languages\Russian.isl"
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
+Name: "fpsservice"; Description: "{cm:FpsService}"; GroupDescription: "{cm:AdditionalIcons}"; Check: OfferFpsService
+
+[CustomMessages]
+english.FpsService=Set up the Window Island FPS service
+russian.FpsService=Установить службу FPS для Window Island
+english.FpsServiceFailed=FPS service setup did not finish. You can retry from the Performance panel.
+russian.FpsServiceFailed=Установка службы FPS не завершилась. Её можно повторить через панель «Нагрузка».
 
 [Files]
 Source: "{#AppExecutable}"; DestDir: "{app}"; DestName: "window-island.exe"; Flags: ignoreversion
@@ -43,6 +50,8 @@ Source: "{#Notices}"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#RuntimeDir}\msvcp140.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#RuntimeDir}\vcruntime140.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#RuntimeDir}\vcruntime140_1.dll"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#PresentMonExecutable}"; DestDir: "{app}\tools"; Flags: ignoreversion
+Source: "{#FpsInstaller}"; DestDir: "{app}\tools"; Flags: ignoreversion
 Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\CHANGELOG.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
@@ -58,6 +67,21 @@ Name: "{autodesktop}\Window Island"; Filename: "{app}\window-island.exe"; Tasks:
 Filename: "{app}\window-island.exe"; Description: "{cm:LaunchProgram,Window Island}"; WorkingDir: "{app}"; Flags: postinstall nowait skipifsilent
 
 [Code]
+function OfferFpsService(): Boolean;
+begin
+  Result := not WizardSilent and
+    not RegKeyExists(HKLM64, 'SYSTEM\CurrentControlSet\Services\WindowIslandFps');
+end;
+
+procedure ConfigureFpsService();
+var
+  ExitCode: Integer;
+begin
+  if not Exec(ExpandConstant('{app}\window-island.exe'), '--setup-fps-service',
+    ExpandConstant('{app}'), SW_HIDE, ewWaitUntilTerminated, ExitCode) or (ExitCode <> 0) then
+    MsgBox(CustomMessage('FpsServiceFailed'), mbInformation, MB_OK);
+end;
+
 function ConfigureAirPlayFirewall(const Operation: String): Boolean;
 var
   Directory, Parameters: String;
@@ -90,6 +114,8 @@ end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
+  if (CurStep = ssPostInstall) and OfferFpsService() and WizardIsTaskSelected('fpsservice') then
+    ConfigureFpsService();
   if (CurStep = ssPostInstall) and not WizardSilent and not AirPlayFirewallConfigured() then
     if ConfigureAirPlayFirewall('Add') then
       RegWriteStringValue(HKCU, 'Software\WindowIsland\Installer', 'AirPlayFirewall', ExpandConstant('{app}'));

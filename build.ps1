@@ -18,6 +18,14 @@ try {
             "--remap-path-prefix=$env:USERPROFILE=/build-user"
         ) -join [char]31
     }
+    # Temporary directory cleanup can leave Cargo fingerprints without Skia bindings.
+    $brokenSkia = Get-ChildItem -Path "$env:CARGO_TARGET_DIR\release\build\skia-bindings-*" -Directory -ErrorAction SilentlyContinue |
+        Where-Object { (Test-Path -LiteralPath "$($_.FullName)\output") -and
+            -not (Test-Path -LiteralPath "$($_.FullName)\out\skia\bindings.rs") }
+    if ($brokenSkia) {
+        cargo clean -p skia-bindings --release
+        if ($LASTEXITCODE -ne 0) { throw 'Не удалось очистить повреждённый кеш Skia' }
+    }
     cargo build --release --locked --bin window-island
     if ($LASTEXITCODE -ne 0) { throw "Cargo завершился с кодом $LASTEXITCODE" }
 
@@ -41,13 +49,23 @@ try {
     }
 
     New-Item -ItemType Directory -Path $installDir -Force | Out-Null
-    Get-Process -Name window-island -ErrorAction SilentlyContinue |
+    $staged = Join-Path $installDir "window-island-$PID.tmp"
+    try {
+        Copy-Item -LiteralPath $built -Destination $staged -Force
+        if ((Get-FileHash -LiteralPath $built).Hash -ne (Get-FileHash -LiteralPath $staged).Hash) {
+            throw 'Копия отличается от собранного файла'
+        }
+        Get-Process -Name window-island -ErrorAction SilentlyContinue |
         Where-Object { $_.Path -eq $destination } |
         ForEach-Object { Stop-Process -Id $_.Id; $_.WaitForExit(5000) | Out-Null }
 
-    Copy-Item -LiteralPath $built -Destination $destination -Force
-    if ((Get-FileHash -LiteralPath $built).Hash -ne (Get-FileHash -LiteralPath $destination).Hash) {
-        throw 'Установленный файл отличается от собранного'
+        if (Test-Path -LiteralPath $destination) {
+            [System.IO.File]::Replace($staged, $destination, [NullString]::Value)
+        } else {
+            [System.IO.File]::Move($staged, $destination)
+        }
+    } finally {
+        Remove-Item -LiteralPath $staged -Force -ErrorAction SilentlyContinue
     }
 
     $shortcut = (New-Object -ComObject WScript.Shell).CreateShortcut((Join-Path $project 'Window Island.lnk'))

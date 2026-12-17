@@ -1,5 +1,43 @@
 use super::*;
 
+fn transition_delta(elapsed: Duration, frame: Duration, moving: bool) -> f32 {
+    let active = if moving { elapsed } else { elapsed.min(frame) };
+    active.as_secs_f32().min(0.05)
+}
+
+#[test]
+fn idle_time_does_not_skip_transition_start() {
+    for hz in [60, 120, 144, 240] {
+        let frame = Duration::from_secs_f64(1.0 / hz as f64);
+        assert_eq!(transition_delta(Duration::from_secs(1), frame, false), frame.as_secs_f32());
+        assert_eq!(transition_delta(frame / 2, frame, false), (frame / 2).as_secs_f32());
+        assert_eq!(transition_delta(frame * 2, frame, true), (frame * 2).as_secs_f32());
+        assert_eq!(transition_delta(Duration::from_secs(1), frame, true), 0.05);
+    }
+}
+
+#[test]
+fn transition_reversal_matches_across_refresh_rates() {
+    let mut reference = Motion::default();
+    reference.step(1.0, 0.125, 22.0, false);
+    reference.step(0.0, 0.125, 22.0, false);
+    for hz in [60, 120, 144, 240] {
+        let mut motion = Motion::default();
+        for target in [1.0, 0.0] {
+            for _ in 0..hz / 8 {
+                motion.step(target, 1.0 / hz as f32, 22.0, false);
+            }
+            if hz % 8 != 0 {
+                motion.step(target, 0.125 - (hz / 8) as f32 / hz as f32, 22.0, false);
+            }
+        }
+        assert!((motion.value - reference.value).abs() < 0.00001);
+        assert!((motion.velocity - reference.velocity).abs() < 0.0001);
+        motion.step(1.0, 0.0, 22.0, true);
+        assert_eq!((motion.value, motion.velocity), (1.0, 0.0));
+    }
+}
+
 impl App {
     pub(super) fn render(&mut self) {
         if self.display_dirty {
@@ -11,14 +49,19 @@ impl App {
         {
             return;
         }
-        let mut elapsed = now - self.last;
-        if self.hover_dirty && !self.moving {
-            elapsed = elapsed.min(self.frame);
-        }
+        let elapsed = now - self.last;
         self.hover_dirty = false;
-        let dt = elapsed.as_secs_f32().min(0.05);
+        let dt = transition_delta(elapsed, self.frame, self.moving);
         self.last = now;
         let (show_download_banners, mut check_window_order) = self.poll_frame_services(now);
+        let performance_shortcut = quick_access::Shortcut::Performance;
+        if self.shortcuts.hidden(performance_shortcut) {
+            self.performance.enabled = false;
+        }
+        let performance_active = self.performance.enabled && !self.tucked;
+        self.performance.update(&self.search_proxy, performance_active);
+        let performance_target = f32::from(performance_active);
+        self.performance.reveal.step(performance_target, dt, 15.0, self.reduce || self.tucked);
         let lyric_discontinuity = self.poll_media(now);
         self.poll_search_results(now);
         let (notice_target, slide_target, notification_transition_moving) = self.poll_notifications(now, dt);
@@ -47,14 +90,16 @@ impl App {
                 self.lyrics_requested = query.clone();
                 self.lyrics_data = None;
                 self.lyrics_amll_requested = None;
-                self.lyrics_retry = None;
+                self.lyrics_retry = [None, None];
                 self.lyrics_attempts = [0; 2];
                 if let Some(query) = query {
                     let _ = self.lyrics_tx.send(lyrics::Request { query, source: lyrics::Source::Lrclib });
                 }
             }
         }
-        let amll_id = self.playback.track.as_ref().and_then(|track| spotify_lyrics_id(track, &self.playback.spotify_state));
+        let amll_id = query_track.filter(|_| self.lyrics_data.as_ref()
+            .is_none_or(|data| data.needs_fallback()))
+            .and_then(|track| spotify_lyrics_id(track, &self.playback.spotify_state));
         while let Ok(result) = self.lyrics_rx.try_recv() {
             if self.lyrics_requested.as_ref() != Some(&result.request.query) {
                 continue;
@@ -66,13 +111,15 @@ impl App {
                 _ => continue,
             };
             let ready = !result.lines.is_empty() || result.instrumental;
+            if self.lyrics_data.as_ref().is_some_and(|data| !data.lines.is_empty() || data.instrumental) {
+                continue;
+            }
             if ready {
-                self.lyrics_retry = None;
+                self.lyrics_retry = [None, None];
             } else if let Some(delay) = result.retry_after {
                 if self.lyrics_attempts[source] < 2 {
                     if let Some(due) = now.checked_add(delay.max(Duration::from_secs(2))) {
-                        let replace = self.lyrics_retry.as_ref().is_none_or(|(earlier, _)| due <= *earlier);
-                        if replace { self.lyrics_retry = Some((due, result.request.clone())); }
+                        self.lyrics_retry[source] = Some((due, result.request.clone()));
                     }
                 }
             }
@@ -83,15 +130,16 @@ impl App {
         if let Some(data) = self.lyrics_data.as_ref().filter(|data| data.needs_fallback()) {
             if let Some(id) = amll_id.filter(|id| self.lyrics_amll_requested.as_deref() != Some(id)) {
                 self.lyrics_amll_requested = Some(id.to_owned());
+                self.lyrics_retry[1] = None;
+                self.lyrics_attempts[1] = 0;
                 let _ = self.lyrics_tx.send(lyrics::Request {
                     query: data.request.query.clone(),
                     source: lyrics::Source::Amll(id.to_owned()),
                 });
             }
         }
-        if self.lyrics_retry.as_ref().is_some_and(|(due, _)| now >= *due) {
-            if let Some((_, request)) = self.lyrics_retry.take() {
-                let source = usize::from(matches!(&request.source, lyrics::Source::Amll(_)));
+        for (source, slot) in self.lyrics_retry.iter_mut().enumerate() {
+            if let Some((_, request)) = slot.take_if(|(due, _)| now >= *due) {
                 self.lyrics_attempts[source] += 1;
                 let _ = self.lyrics_tx.send(request);
             }
@@ -103,8 +151,10 @@ impl App {
             .then(|| self.timers.compact_display(now)).flatten();
         let music_mode_target = music_mode_available && !self.expanded && timer_header.is_none();
         self.next_lyric_at = None;
-        let current_lyric = if !self.expanded
+        let current_lyric = if !self.tucked && !self.expanded
             && lyrics_allowed
+            && !self.shortcuts.hidden(quick_access::Shortcut::Lyrics)
+            && !self.shortcuts.hidden(quick_access::Shortcut::Music)
             && (self.notification.is_none() || music_mode_target)
         {
             self.playback.track
@@ -138,7 +188,7 @@ impl App {
         let lyric_cue = current_lyric.map(|(_, cue)| cue);
         let lyric_transition_moving = self.lyrics_transition.step(dt, self.reduce);
         // Keep the header settled while new metadata and artwork arrive.
-        let hold_lyrics_layout = !self.reduce && self.notification.is_none()
+        let hold_lyrics_layout = !self.tucked && !self.reduce && self.notification.is_none()
             && self.lyrics_track_hold_until.is_some_and(|deadline| now < deadline);
         let lyrics_target = if lyrics_layout_visible(
             self.expanded,
@@ -192,7 +242,7 @@ impl App {
         };
         self.music_mode_visibility.step(u8::from(music_mode_target) as f32, dt, 21.0, self.reduce);
         let music_mix = self.music_mode_visibility.value.clamp(0.0, 1.0);
-        let light_show_target = if !self.reduce && music_mode_target
+        let light_show_target = if !self.tucked && !self.reduce && music_mode_target
             && self.music_mode == Some(MusicStyle::Spectrum) && !self.file_hover
             && self.notification.is_none() && self.compact_feedback.is_none()
         { 1.0 } else { 0.0 };
@@ -327,7 +377,7 @@ impl App {
         let transition = cover_strip::travel_fraction(cover_progress);
         let palette = self.playback.previous_palette.blend(self.playback.cover_palette, transition);
         let wave_color = palette.primary();
-        self.moving = self.playback.cover_slide.is_some()
+        self.moving = self.performance.reveal.value != performance_target || self.playback.cover_slide.is_some()
             || self.media_visibility.value != media_target
             || self.music_mode_visibility.value != u8::from(music_mode_target) as f32
             || self.music_style_motion.value != style_target
@@ -353,10 +403,13 @@ impl App {
             || self.lyric_line_visibility.value != line_target
             || lyric_transition_moving;
         if self.compact_feedback.is_none() && !self.expanded && self.opening.value == 0.0
+            && !self.tucked && self.tuck.value == 0.0
             && self.notification.is_none() && !self.file_hover && !self.focus.active()
         {
-            let next = self.pending_downloads.pop_front()
-                .map(|path| (CompactFeedbackKind::Download(path), Duration::from_secs(4)))
+            let next = self.pending_phone_file.take()
+                .map(|path| (CompactFeedbackKind::PhoneFile(path), Duration::from_secs(4)))
+                .or_else(|| self.pending_downloads.pop_front()
+                    .map(|path| (CompactFeedbackKind::Download(path), Duration::from_secs(4))))
                 .or_else(|| {
                     if !show_download_banners {
                         return None;
@@ -384,24 +437,40 @@ impl App {
         let progress = self.opening.value.clamp(0.0, 1.0);
         let hover = self.highlight.value.clamp(0.0, 1.0);
         let update_gate = (1.0 - progress).powi(2) * (1.0 - self.file_hover_visibility.value.clamp(0.0, 1.0));
-        let can_announce_update = !self.expanded && progress < 0.02 && self.notification.is_none()
+        let can_announce_update = !self.tucked && !self.expanded && progress < 0.02 && self.notification.is_none()
             && self.compact_feedback.is_none() && !self.file_hover && !self.focus.active();
         let update_compact = self.updates.compact(now, update_gate, can_announce_update, self.reduce);
         self.moving |= update_compact.moving | self.updates.step(now, dt, self.reduce);
-        let compact_visible = !self.expanded && self.file_hover_visibility.value < 0.999;
+        if let Some(window) = self.mirror_observer.as_ref().and_then(airplay_window::Observer::take_window) {
+            self.mirror_reveal = Some(airplay_window::Reveal::new(window, now));
+        }
+        let hidden = self.tucked && self.tuck.value == 1.0;
+        let compact_visible = !hidden && !self.expanded && self.file_hover_visibility.value < 0.999;
         let gradient_active = (music_mode_target && compact_visible)
             || (music_mode_available && backdrop_target > 0.0);
-        let meter_active = playing && !self.reduce && (compact_visible || gradient_active);
+        let meter_active = !self.tucked && playing && !self.reduce && (compact_visible || gradient_active);
         let eclipse_active = meter_active && compact_visible && self.visualizer_style == visualizer::Style::Eclipse;
         if let Some(meter) = &self.meter {
             meter.set_eclipse_enabled(eclipse_active);
             meter.set_enabled(meter_active);
         }
+        // Continue processing timers, media, notifications and updates above. The
+        // compositor retains the grip until a resize, renderer reset or reveal.
+        if hidden && self.grip_presented && self.window_region.is_some()
+            && self.mirror_reveal.is_none() && self.light_show.is_none()
+        {
+            self.moving = false;
+            return;
+        }
+        self.grip_presented = false;
         let spectrum = if meter_active {
             self.meter.as_ref().map_or([0.0; 9], |meter| meter.levels())
         } else {
             [0.0; 9]
         };
+        // Audio continues at its own cadence even when UI transitions are idle.
+        let ui_dt = dt;
+        let dt = elapsed.as_secs_f32().min(0.05);
         let (audio_pulse, audio_onset) = if meter_active {
             let percussion = self.meter.as_ref().map_or([0.0; 3], audio_meter::Meter::beat_levels);
             self.bass_pulse.step(percussion, dt)
@@ -441,6 +510,7 @@ impl App {
         } else {
             self.lyric_motion = Default::default();
         }
+        let dt = ui_dt;
         self.buttons.begin_frame(dt, self.reduce);
         self.hover_regions.begin_frame(self.cursor);
         #[cfg(test)]
@@ -449,10 +519,7 @@ impl App {
         let main_panel_drawn = progress >= 0.99 && !self.settings && !self.windows_view
             && !self.devices_view && !self.updates.open && self.quick_view.is_none();
         let canvas = gpu.canvas();
-        canvas.clear(Color::TRANSPARENT);
-        canvas.save();
         let scale = self.display.scale;
-        canvas.scale((scale, scale));
         let (notice_width, notice_opacity) =
             notification_visuals(self.notification_slide.value, self.notification.is_some());
         let ordinary_width = 240.0 + 100.0 * self.lyrics_visibility.value.max(notice_width).clamp(0.0, 1.0);
@@ -554,37 +621,81 @@ impl App {
         let radius = (23.0 + 7.0 * progress + 4.0 * music_mix * (1.0 - progress)
             + 2.0 * detail + 6.0 * compact_lyrics)
             .min(width / 2.0).min(height / 2.0);
+        let tuck_target = f32::from(self.tucked);
+        let previous_position = self.display.tucked_position(self.tuck.value);
+        self.tuck.step(tuck_target, dt, 24.0, self.reduce);
+        self.moving |= self.tuck.value != tuck_target;
+        let tuck = self.tuck.value.clamp(0.0, 1.0);
+        let position = self.display.tucked_position(tuck);
+        if position != previous_position {
+            if let Some(window) = &self.window { window.set_outer_position(position); }
+        }
+        let lift = ((height + 2.0) * tuck * scale).round() / scale;
         if self.light_show.is_some() || self.light_show_visibility.value > 0.015 {
             let beam_opacity = self.light_show_visibility.value.clamp(0.0, 1.0)
                 * (1.0 - progress) * (1.0 - hover_expand) * music_mix
-                * self.gradient_motion.spotlight_visibility(pulse);
+                * self.gradient_motion.spotlight_visibility(pulse) * (1.0 - tuck);
             music_light_show::LightShow::render(
                 &mut self.light_show, windows::Win32::Foundation::HWND(self.hwnd),
                 self.display, rect, radius, palette, &self.gradient_motion, pulse, beam_opacity, now,
             );
         }
-        if let Some(window) = self.mirror_observer.as_ref().and_then(airplay_window::Observer::take_window) {
-            self.mirror_reveal = Some(airplay_window::Reveal::new(window, now));
-        }
         let (mirror_moving, mirror_neck) = self.mirror_reveal.as_mut()
-            .and_then(|reveal| reveal.frame(now, windows::Win32::Foundation::HWND(self.hwnd), self.display, rect, self.reduce))
+            .and_then(|reveal| reveal.frame(now, windows::Win32::Foundation::HWND(self.hwnd), self.display, rect, self.reduce || tuck > 0.0))
             .unwrap_or((false, None));
         self.moving |= mirror_moving;
         if !mirror_moving {
             self.mirror_reveal = None;
         }
-        let contour = IslandShape::scaled(left, width, height, radius, scale);
+        let grip = Rect::from_xywh(W as f32 * 0.5 - 38.0, 0.0, 76.0, 6.0);
+        let contour = if tuck == 1.0 {
+            IslandShape::scaled(grip.left, grip.width(), grip.height(), 3.0, scale)
+        } else if tuck > 0.0 {
+            IslandShape::scaled(left, width, (height - lift).max(grip.height()), 0.0, scale)
+        } else {
+            IslandShape::scaled(left, width, height, radius, scale)
+        };
         HIT_SHAPE.with(|shape| shape.set(contour));
+        let performance_drops = self.performance.drops(rect, scale);
+        let drop_regions = performance_drops.as_ref().map(|drops| drops.regions(scale));
+        let drop_neck = performance_drops.as_ref().is_some_and(performance::Drops::has_neck);
         let mask_lyrics = compact_lyrics > 0.001 && mirror_neck.is_none();
         let dimensions = contour.window_region(mask_lyrics);
-        if self.window_region != Some(dimensions) || mirror_neck.is_some() {
+        canvas.save();
+        // A layered DIB persists between frames. Limit writes to the visible
+        // region and its AA padding, clearing both old and new extents on resize.
+        if self.renderer == RendererMode::Light && mirror_neck.is_none() {
+            if let Some(old) = self.window_region {
+                let mut left = old.left.min(dimensions.left);
+                let mut right = old.right.max(dimensions.right);
+                let mut bottom = old.bottom.max(dimensions.bottom);
+                for drop in self.performance.regions.into_iter().flatten().chain(drop_regions.into_iter().flatten()) {
+                    left = left.min(drop.left);
+                    right = right.max(drop.right);
+                    bottom = bottom.max(drop.bottom);
+                }
+                canvas.clip_rect(Rect::from_ltrb(
+                    left as f32, 0.0, right as f32, bottom as f32,
+                ), skia_safe::ClipOp::Intersect, false);
+            }
+        }
+        canvas.clear(Color::TRANSPARENT);
+        canvas.scale((scale, scale));
+        canvas.translate((0.0, -lift));
+        if self.window_region != Some(dimensions) || mirror_neck.is_some()
+            || drop_neck || self.performance.regions != drop_regions
+        {
             let region = make_island_region(dimensions);
             if !region.is_null() {
                 let extended = mirror_neck.is_some_and(|neck| {
                     neck.extend_region(windows::Win32::Graphics::Gdi::HRGN(region), scale)
                 });
+                if let Some(drops) = &performance_drops {
+                    drops.extend_region(region, scale);
+                }
                 if unsafe { SetWindowRgn(self.hwnd, region, 1) } != 0 {
-                    self.window_region = (!extended).then_some(dimensions);
+                    self.window_region = (!extended && !drop_neck).then_some(dimensions);
+                    self.performance.regions = drop_regions;
                 } else {
                     unsafe {
                         DeleteObject(region);
@@ -594,6 +705,9 @@ impl App {
         }
         let shape = RRect::new_rect_xy(rect, radius, radius);
         let v = (20.0 + 24.0 * hover + 70.0 * self.file_hover_visibility.value.clamp(0.0, 1.0)) as u8;
+        if let Some(drops) = performance_drops.as_ref().filter(|_| !mask_lyrics) {
+            drops.draw(canvas, &self.font);
+        }
         draw_island_shell(canvas, shape, rect, radius, v, mask_lyrics);
         let mut paint = Paint::default();
         paint.set_anti_alias(true);
@@ -658,7 +772,7 @@ impl App {
                         download_badge.center_y() - BUTTON_SIZE / 2.0);
                     Some(hit)
                 }
-                CompactFeedbackKind::Downloading(_) | CompactFeedbackKind::Download(_)
+                CompactFeedbackKind::Downloading(_) | CompactFeedbackKind::Download(_) | CompactFeedbackKind::PhoneFile(_)
                     if feedback_alpha > 0.42 && dock < 0.28 =>
                 {
                     let visible = Rect::from_ltrb(
@@ -1190,14 +1304,14 @@ impl App {
                 canvas.restore();
             }
             if feedback_visibility > 0.001 && matches!(feedback.kind,
-                CompactFeedbackKind::Downloading(_) | CompactFeedbackKind::Download(_))
+                CompactFeedbackKind::Downloading(_) | CompactFeedbackKind::Download(_) | CompactFeedbackKind::PhoneFile(_))
             {
                 let scale = 1.0 + 0.12 * download_hover * dock;
                 let size = download_badge.width() * scale;
                 let badge = Rect::from_xywh(download_badge.center_x() - size / 2.0,
                     download_badge.center_y() - size / 2.0, size, size);
                 let alpha = (255.0 * feedback_visibility) as u8;
-                let finished = matches!(feedback.kind, CompactFeedbackKind::Download(_));
+                let finished = matches!(feedback.kind, CompactFeedbackKind::Download(_) | CompactFeedbackKind::PhoneFile(_));
                 let check = if !finished { 0.0 } else if self.reduce { 1.0 } else {
                     let elapsed = now.saturating_duration_since(feedback.mark_started).as_secs_f32();
                     feedback_ease((elapsed / DOWNLOAD_MARK.as_secs_f32() - 0.30) / 0.70)
@@ -1228,9 +1342,24 @@ impl App {
         }
         if mask_lyrics {
             mask_lyric_capsule(canvas, shape);
+            if let Some(drops) = &performance_drops {
+                canvas.save();
+                canvas.clip_rect(Rect::from_ltrb(0.0, rect.bottom - 3.0, W as f32, HT as f32), None, false);
+                drops.draw(canvas, &self.font);
+                canvas.restore();
+            }
         }
         self.moving |= self.buttons.moving;
         canvas.restore();
+        if tuck > 0.0 {
+            canvas.save();
+            canvas.scale((scale, scale));
+            let mut paint = Paint::default();
+            paint.set_anti_alias(true);
+            paint.set_color(Color::from_argb((255.0 * tuck) as u8, 24, 24, 26));
+            canvas.draw_round_rect(grip, 3.0, 3.0, &paint);
+            canvas.restore();
+        }
         #[cfg(test)]
         memory_probe::record_frame_draw(draw_started.duration_since(now), draw_started.elapsed());
         let presented = gpu.present();
@@ -1254,6 +1383,7 @@ impl App {
             }
             return;
         }
+        self.grip_presented = tuck == 1.0 && self.window_region == Some(dimensions);
         if check_window_order {
             keep_island_above_normal_windows(self.hwnd);
             self.last_visibility_check = Some(now);

@@ -22,9 +22,10 @@ pub enum Shortcut {
     ScreenMirror,
     Discord,
     Assistants,
+    Performance,
 }
 impl Shortcut {
-    pub const ALL: [Self; 18] = [
+    pub const ALL: [Self; 19] = [
         Self::Search,
         Self::AudioDevices,
         Self::Timer,
@@ -43,8 +44,9 @@ impl Shortcut {
         Self::ScreenTranslate,
         Self::ScreenMirror,
         Self::Discord,
+        Self::Performance,
     ];
-    pub const DEFAULT_QUICK: [Self; 11] = [
+    pub const DEFAULT_QUICK: [Self; 12] = [
         Self::Search,
         Self::AudioDevices,
         Self::Timer,
@@ -56,6 +58,7 @@ impl Shortcut {
         Self::Discord,
         Self::ScreenText,
         Self::ScreenTranslate,
+        Self::Performance,
     ];
 
     pub const fn mask(self) -> u32 {
@@ -83,70 +86,124 @@ impl Shortcut {
             Self::ScreenMirror => "AirPlay",
             Self::Discord => "Discord",
             Self::Assistants => "ИИ",
+            Self::Performance => "Нагрузка",
         }
     }
 }
 const LEGACY_ASSISTANTS: u32 = Shortcut::Codex.mask() | Shortcut::Claude.mask();
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Placement {
+    Hidden,
+    Bar,
+    More,
+    Inline,
+}
+
+impl Placement {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Hidden => "Скрыть",
+            Self::Bar => "Сверху",
+            Self::More => "Ещё",
+            Self::Inline => "Внутри",
+        }
+    }
+}
+
+impl Shortcut {
+    pub fn supports_inline(self) -> bool {
+        matches!(self, Self::Music | Self::Volume | Self::Brightness | Self::Mixer | Self::Windows)
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
-pub struct Shortcuts(u32, u32, u32);
+pub struct Shortcuts {
+    placements: u64,
+    disabled: u32,
+}
+
 impl Shortcuts {
+    fn from_legacy(pinned: u32, disabled: u32, more: u32, hidden: u32) -> Self {
+        let mut layout = Self { placements: 0, disabled };
+        for shortcut in Shortcut::ALL {
+            let mask = shortcut.mask();
+            let legacy = if shortcut == Shortcut::Assistants { LEGACY_ASSISTANTS } else { 0 };
+            let place = if hidden & mask != 0 {
+                Placement::Hidden
+            } else if pinned & (mask | legacy) != 0 {
+                Placement::Bar
+            } else if Shortcut::DEFAULT_QUICK.contains(&shortcut) {
+                if more & mask != 0 || (legacy != 0 && more & legacy == legacy) {
+                    Placement::More
+                } else {
+                    Placement::Bar
+                }
+            } else if shortcut.supports_inline() {
+                Placement::Inline
+            } else {
+                Placement::Hidden
+            };
+            layout = layout.with_placement(shortcut, place);
+        }
+        layout
+    }
+
     #[cfg(test)]
     pub(crate) fn benchmark(mask: u32) -> Self {
-        Self(mask, 0, 0)
+        Self::from_legacy(mask, 0, 0, 0)
     }
 
     #[cfg(test)]
     pub(crate) fn benchmark_hide_quick(&mut self, shortcut: Shortcut) {
-        self.2 |= shortcut.mask();
+        *self = self.with_placement(shortcut, Placement::More);
     }
 
     #[cfg(test)]
     pub(crate) fn benchmark_hide_feature(&mut self, shortcut: Shortcut) {
-        self.1 |= shortcut.mask();
+        self.disabled |= shortcut.mask();
     }
 
     pub fn load() -> Self {
         let key = RegKey::predef(HKEY_CURRENT_USER)
-            .open_subkey(r"Software\WindowIsland")
-            .ok();
-        let old_defaults = default_utility_mask();
-        let value = key
-            .as_ref()
-            .and_then(|key| key.get_value::<u32, _>("QuickAccessV3").ok())
-            .unwrap_or_else(|| {
-                key.as_ref()
-                    .and_then(|key| key.get_value::<u32, _>("QuickAccessV2").ok())
-                    .unwrap_or_else(|| {
-                        key.as_ref()
-                            .and_then(|key| key.get_value::<u32, _>("QuickAccess").ok())
-                            .unwrap_or(0)
-                            | old_defaults
-                    })
-                    | Shortcut::Timer.mask()
-            });
-        let hidden = key
-            .as_ref()
-            .and_then(|key| key.get_value::<u32, _>("HiddenFeatures").ok())
-            .unwrap_or(0);
-        let quick_hidden = key
-            .as_ref()
-            .and_then(|key| key.get_value::<u32, _>("HiddenQuickAccess").ok())
-            .unwrap_or(0);
-        Self(value, hidden, quick_hidden)
-    }
-    pub fn has(self, shortcut: Shortcut) -> bool {
-        let mask = if shortcut == Shortcut::Assistants {
-            shortcut.mask() | LEGACY_ASSISTANTS
+            .open_subkey(r"Software\WindowIsland").ok();
+        let value = |name| key.as_ref().and_then(|key| key.get_value::<u32, _>(name).ok());
+        let disabled = value("HiddenFeatures").unwrap_or(0);
+        if let Some((placements, _)) = saved_layout(key.as_ref()) {
+            Self { placements, disabled }
         } else {
-            shortcut.mask()
-        };
-        self.0 & mask != 0
+            Self::from_legacy(
+                legacy_pins(key.as_ref()), disabled,
+                value("HiddenQuickAccess").unwrap_or(0),
+                value("HiddenInterface").unwrap_or(0),
+            )
+        }
     }
-    pub fn in_quick_access(self, shortcut: Shortcut) -> bool {
-        self.2 & shortcut.mask() == 0
-            && (shortcut != Shortcut::Assistants || self.2 & LEGACY_ASSISTANTS != LEGACY_ASSISTANTS)
-            && (self.has(shortcut) || Shortcut::DEFAULT_QUICK.contains(&shortcut))
+
+    pub fn reset_placement(self) -> Self {
+        Self::from_legacy(0, self.disabled, 0, 0)
+    }
+
+    pub fn placement(self, shortcut: Shortcut) -> Placement {
+        let shortcut = match shortcut {
+            Shortcut::Codex | Shortcut::Claude => Shortcut::Assistants,
+            other => other,
+        };
+        match (self.placements >> (shortcut as u32 * 2)) & 3 {
+            1 => Placement::Bar,
+            2 => Placement::More,
+            3 if shortcut.supports_inline() => Placement::Inline,
+            _ => Placement::Hidden,
+        }
+    }
+
+    pub fn with_placement(self, shortcut: Shortcut, placement: Placement) -> Self {
+        let shift = shortcut as u32 * 2;
+        Self { placements: (self.placements & !(3 << shift)) | ((placement as u64) << shift), ..self }
+    }
+
+    pub fn inline(self, shortcut: Shortcut) -> bool {
+        !self.hidden(shortcut) && self.placement(shortcut) == Placement::Inline
     }
 
     pub fn assistants(self) -> impl Iterator<Item = Shortcut> {
@@ -155,80 +212,61 @@ impl Shortcuts {
             .filter(move |_| !self.hidden(Shortcut::Assistants))
     }
 
-    pub fn toggle_quick_access(&mut self, shortcut: Shortcut) -> bool {
-        if !Shortcut::DEFAULT_QUICK.contains(&shortcut) {
-            return self.toggle(shortcut);
-        }
-        let updated = if shortcut == Shortcut::Assistants && !self.in_quick_access(shortcut) {
-            self.2 & !(shortcut.mask() | LEGACY_ASSISTANTS)
-        } else {
-            self.2 ^ shortcut.mask()
-        };
-        if RegKey::predef(HKEY_CURRENT_USER)
-            .create_subkey(r"Software\WindowIsland")
-            .and_then(|(key, _)| key.set_value("HiddenQuickAccess", &updated))
-            .is_ok()
-        {
-            self.2 = updated;
-            true
-        } else {
-            false
-        }
-    }
-
     pub fn hidden(self, shortcut: Shortcut) -> bool {
         match shortcut {
             Shortcut::Assistants | Shortcut::Codex | Shortcut::Claude => {
-                self.1 & Shortcut::Assistants.mask() != 0
-                    || self.1 & LEGACY_ASSISTANTS == LEGACY_ASSISTANTS
+                self.disabled & Shortcut::Assistants.mask() != 0
+                    || self.disabled & LEGACY_ASSISTANTS == LEGACY_ASSISTANTS
             }
-            _ => self.1 & shortcut.mask() != 0,
+            _ => self.disabled & shortcut.mask() != 0,
         }
     }
-    pub fn toggle_hidden(&mut self, shortcut: Shortcut) -> bool {
+
+    pub fn toggle_enabled(&mut self, shortcut: Shortcut) -> bool {
         let updated = if shortcut == Shortcut::Assistants && self.hidden(shortcut) {
-            let legacy = if self.1 & LEGACY_ASSISTANTS == LEGACY_ASSISTANTS {
+            let legacy = if self.disabled & LEGACY_ASSISTANTS == LEGACY_ASSISTANTS {
                 LEGACY_ASSISTANTS
             } else {
                 0
             };
-            self.1 & !(shortcut.mask() | legacy)
+            self.disabled & !(shortcut.mask() | legacy)
         } else {
-            self.1 ^ shortcut.mask()
+            self.disabled ^ shortcut.mask()
         };
         if RegKey::predef(HKEY_CURRENT_USER)
             .create_subkey(r"Software\WindowIsland")
             .and_then(|(key, _)| key.set_value("HiddenFeatures", &updated))
             .is_ok()
         {
-            self.1 = updated;
+            self.disabled = updated;
             true
         } else {
             false
         }
     }
-    pub fn toggle(&mut self, shortcut: Shortcut) -> bool {
-        let updated = if shortcut == Shortcut::Assistants {
-            let pinned = if self.has(shortcut) {
-                0
-            } else {
-                shortcut.mask()
-            };
-            (self.0 & !(shortcut.mask() | LEGACY_ASSISTANTS)) | pinned
-        } else {
-            self.0 ^ shortcut.mask()
-        };
-        if RegKey::predef(HKEY_CURRENT_USER)
+
+    pub fn save_layout(self, order: &[Shortcut]) -> bool {
+        let order = order.iter().map(|shortcut| shortcut.mask().to_string()).collect::<Vec<_>>().join(",");
+        let value = format!("{:x}:{order}", self.placements);
+        RegKey::predef(HKEY_CURRENT_USER)
             .create_subkey(r"Software\WindowIsland")
-            .and_then(|(key, _)| key.set_value("QuickAccessV3", &updated))
+            .and_then(|(key, _)| key.set_value("ShortcutLayoutV1", &value))
             .is_ok()
-        {
-            self.0 = updated;
-            true
-        } else {
-            false
-        }
     }
+}
+
+fn saved_layout(key: Option<&RegKey>) -> Option<(u64, Vec<Shortcut>)> {
+    let value = key?.get_value::<String, _>("ShortcutLayoutV1").ok()?;
+    let (placements, order) = value.split_once(':')?;
+    Some((u64::from_str_radix(placements, 16).ok()?, parse_order(order)))
+}
+
+fn legacy_pins(key: Option<&RegKey>) -> u32 {
+    let value = |name| key.and_then(|key| key.get_value::<u32, _>(name).ok());
+    value("QuickAccessV3").unwrap_or_else(|| {
+        value("QuickAccessV2").unwrap_or_else(|| value("QuickAccess").unwrap_or(0) | default_utility_mask())
+            | Shortcut::Timer.mask()
+    })
 }
 
 fn parse_order(value: &str) -> Vec<Shortcut> {
@@ -253,23 +291,21 @@ fn parse_order(value: &str) -> Vec<Shortcut> {
     order
 }
 pub fn load_order() -> Vec<Shortcut> {
-    let value = RegKey::predef(HKEY_CURRENT_USER)
-        .open_subkey(r"Software\WindowIsland")
-        .ok()
-        .and_then(|key| key.get_value::<String, _>("ShortcutOrder").ok())
+    let key = RegKey::predef(HKEY_CURRENT_USER).open_subkey(r"Software\WindowIsland").ok();
+    if let Some((_, order)) = saved_layout(key.as_ref()) { return order; }
+    let pins = legacy_pins(key.as_ref());
+    let value = key.as_ref().and_then(|key| key.get_value::<String, _>("ShortcutOrder").ok())
         .unwrap_or_default();
-    parse_order(&value)
-}
-pub fn save_order(order: &[Shortcut]) -> bool {
-    let value = order
-        .iter()
-        .map(|shortcut| shortcut.mask().to_string())
-        .collect::<Vec<_>>()
-        .join(",");
-    RegKey::predef(HKEY_CURRENT_USER)
-        .create_subkey(r"Software\WindowIsland")
-        .and_then(|(key, _)| key.set_value("ShortcutOrder", &value))
-        .is_ok()
+    let pinned = |shortcut: &Shortcut| {
+        let legacy = if *shortcut == Shortcut::Assistants { LEGACY_ASSISTANTS } else { 0 };
+        pins & (shortcut.mask() | legacy) != 0
+    };
+    let legacy_order = parse_order(&value);
+    legacy_order.iter().copied().filter(pinned)
+        .chain(Shortcut::DEFAULT_QUICK.into_iter().filter(|shortcut| !pinned(shortcut)))
+        .chain(legacy_order.iter().copied().filter(|shortcut|
+            !pinned(shortcut) && !Shortcut::DEFAULT_QUICK.contains(shortcut)))
+        .collect()
 }
 
 pub fn notifications_enabled() -> bool {
@@ -292,7 +328,7 @@ pub(crate) fn codex_observation_enabled() -> bool {
         .open_subkey(r"Software\WindowIsland")
         .and_then(|key| key.get_value::<u32, _>("HiddenFeatures"))
         .unwrap_or(0);
-    !Shortcuts(0, hidden, 0).hidden(Shortcut::Codex)
+    !Shortcuts { placements: 0, disabled: hidden }.hidden(Shortcut::Codex)
 }
 
 fn default_utility_mask() -> u32 {
@@ -313,10 +349,23 @@ mod tests {
     }
     #[test]
     fn visibility_is_independent_of_placement() {
-        let shortcuts = Shortcuts(Shortcut::Music.mask(), Shortcut::Music.mask(), 0);
-        assert!(shortcuts.has(Shortcut::Music));
+        let shortcuts = Shortcuts::from_legacy(Shortcut::Music.mask(), Shortcut::Music.mask(), 0, 0);
+        assert_eq!(shortcuts.placement(Shortcut::Music), Placement::Bar);
         assert!(shortcuts.hidden(Shortcut::Music));
         assert!(!shortcuts.hidden(Shortcut::Timer));
+    }
+
+    #[test]
+    fn hiding_volume_controls_does_not_disable_volume() {
+        let volume = Shortcut::Volume;
+        let hidden = Shortcuts::from_legacy(volume.mask(), 0, 0, volume.mask());
+        assert_eq!(hidden.placement(volume), Placement::Hidden);
+        assert!(!hidden.hidden(volume));
+
+        let disabled = Shortcuts::from_legacy(volume.mask(), volume.mask(), 0, 0);
+        assert_eq!(disabled.placement(volume), Placement::Bar);
+        assert!(disabled.hidden(volume));
+        assert!(disabled.reset_placement().hidden(volume));
     }
     #[test]
     fn assistant_shortcuts_do_not_change_existing_bit_assignments() {
@@ -326,16 +375,14 @@ mod tests {
         assert_eq!(Shortcut::Files.mask(), 1 << 14);
         assert_eq!(Shortcut::ScreenTranslate.mask(), 1 << 16);
         assert_eq!(Shortcut::ScreenMirror.mask(), 1 << 17);
-        let old = Shortcuts(Shortcut::Notifications.mask(), 0, 0);
-        assert!(old.has(Shortcut::Notifications));
-        assert!(!old.has(Shortcut::Codex));
-        assert!(!old.has(Shortcut::Claude));
+        let old = Shortcuts::from_legacy(Shortcut::Notifications.mask(), 0, 0, 0);
+        assert_eq!(old.placement(Shortcut::Notifications), Placement::Bar);
         assert_eq!(Shortcut::Assistants.mask(), 1 << 19);
-        let pinned = Shortcuts(Shortcut::Claude.mask(), Shortcut::Codex.mask(), 0);
-        assert!(pinned.has(Shortcut::Assistants));
+        let pinned = Shortcuts::from_legacy(Shortcut::Claude.mask(), Shortcut::Codex.mask(), 0, 0);
+        assert_eq!(pinned.placement(Shortcut::Assistants), Placement::Bar);
         assert!(!pinned.hidden(Shortcut::Codex));
         assert!(!pinned.hidden(Shortcut::Claude));
-        let both_legacy_hidden = Shortcuts(0, LEGACY_ASSISTANTS, 0);
+        let both_legacy_hidden = Shortcuts::from_legacy(0, LEGACY_ASSISTANTS, 0, 0);
         for shortcut in [Shortcut::Assistants, Shortcut::Codex, Shortcut::Claude] {
             assert!(both_legacy_hidden.hidden(shortcut));
         }
@@ -343,16 +390,27 @@ mod tests {
             pinned.assistants().collect::<Vec<_>>(),
             [Shortcut::Codex, Shortcut::Claude]
         );
-        let hidden = Shortcuts(0, Shortcut::Assistants.mask(), LEGACY_ASSISTANTS);
+        let hidden = Shortcuts::from_legacy(0, Shortcut::Assistants.mask(), LEGACY_ASSISTANTS, 0);
         assert!(hidden.assistants().next().is_none());
-        assert!(!hidden.in_quick_access(Shortcut::Assistants));
+        assert_eq!(hidden.placement(Shortcut::Assistants), Placement::More);
     }
     #[test]
     fn existing_shortcut_bits_survive_migration() {
         let old = Shortcut::Music.mask() | Shortcut::Mixer.mask();
-        let migrated = Shortcuts(old | default_utility_mask(), 0, 0);
-        assert!(migrated.has(Shortcut::Music) && migrated.has(Shortcut::Mixer));
-        assert!(migrated.has(Shortcut::Search) && migrated.has(Shortcut::AudioDevices));
-        assert!(!migrated.has(Shortcut::Windows));
+        let migrated = Shortcuts::from_legacy(old | default_utility_mask(), 0, 0, 0);
+        for item in [Shortcut::Music, Shortcut::Mixer, Shortcut::Search, Shortcut::AudioDevices] {
+            assert_eq!(migrated.placement(item), Placement::Bar);
+        }
+        assert_eq!(migrated.placement(Shortcut::Windows), Placement::Inline);
+    }
+
+    #[test]
+    fn migration_prefers_pinned_discord_and_can_move_it_explicitly() {
+        let discord = Shortcut::Discord;
+        let layout = Shortcuts::from_legacy(discord.mask(), 0, discord.mask(), 0);
+        assert_eq!(layout.placement(discord), Placement::Bar);
+        let layout = layout.with_placement(discord, Placement::More);
+        assert_eq!(layout.placement(discord), Placement::More);
+        assert!(!layout.hidden(discord));
     }
 }

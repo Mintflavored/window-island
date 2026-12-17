@@ -92,13 +92,12 @@ half4 main(float2 p) {
     float chord = sqrt(delta);
     float depth = -projection - chord;
     float limit = -projection + chord;
-    int steps = motion.w > 0.5 ? 21 : 18;
     float threshold = max(0.008, 0.28 / scale);
     float3 point = eye + ray * depth;
     float d = 1.0;
     // The envelope can slope steeply at a fold. A conservative step keeps
     // the ray on the visible surface at silhouettes and around deeper dents.
-    for (int i = 0; i < 21; ++i) {
+    for (int i = 0; i < steps; ++i) {
         point = eye + ray * depth;
         d = distanceToSkin(point);
         if (d < threshold || depth > limit || i + 1 >= steps) { break; }

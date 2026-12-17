@@ -49,7 +49,7 @@ fn visit_runs(font: &Font, text: &str, mut visit: impl FnMut(&Font, &str)) {
     let base = font.typeface();
     let base_id = base.unique_id();
     let mut run_face = base_id;
-    let mut run_font = font.clone();
+    let mut run_font = None;
     let mut start = 0;
     for (index, character) in text.char_indices() {
         let face = if !character.is_ascii() && font.unichar_to_glyph(character as i32) == 0 {
@@ -60,14 +60,18 @@ fn visit_runs(font: &Font, text: &str, mut visit: impl FnMut(&Font, &str)) {
         let face_id = face.as_ref().map_or(base_id, Typeface::unique_id);
         if face_id != run_face {
             if index > start {
-                visit(&run_font, &text[start..index]);
+                visit(run_font.as_ref().unwrap_or(font), &text[start..index]);
             }
             run_face = face_id;
-            run_font.set_typeface(face.unwrap_or_else(|| base.clone()));
+            run_font = face.map(|face| {
+                let mut alternate = font.clone();
+                alternate.set_typeface(face);
+                alternate
+            });
             start = index;
         }
     }
-    visit(&run_font, &text[start..]);
+    visit(run_font.as_ref().unwrap_or(font), &text[start..]);
 }
 
 pub fn width(font: &Font, text: &str) -> f32 {
@@ -81,9 +85,13 @@ pub fn draw(canvas: &Canvas, font: &Font, text: &str, (mut x, y): (f32, f32), pa
         canvas.draw_str(text, (x, y), font, paint);
         return;
     }
+    let mut remaining = text.len();
     visit_runs(font, text, |font, run| {
         canvas.draw_str(run, (x, y), font, paint);
-        x += font.measure_str(run, None).0;
+        remaining -= run.len();
+        if remaining != 0 {
+            x += font.measure_str(run, None).0;
+        }
     });
 }
 

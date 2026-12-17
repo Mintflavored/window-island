@@ -28,6 +28,12 @@ impl Default for DisplayLayout {
 }
 
 impl DisplayLayout {
+    pub fn tucked_position(self, progress: f32) -> PhysicalPosition<i32> {
+        let margin = (TOP_MARGIN * f64::from(self.scale)).round();
+        let offset = (margin * f64::from(progress.clamp(0.0, 1.0))).round() as i32;
+        PhysicalPosition::new(self.position.x, self.position.y.saturating_sub(offset))
+    }
+
     pub fn for_monitor(monitor: &MonitorHandle) -> Option<Self> {
         let mut info = MONITORINFO {
             cbSize: std::mem::size_of::<MONITORINFO>() as u32,
@@ -45,20 +51,30 @@ impl DisplayLayout {
                 bottom: position.y.saturating_add_unsigned(size.height),
             }
         };
-        Self::fit(work.left, work.top, work.right, work.bottom, monitor.scale_factor())
+        let preferred = Self::preferred_scale(monitor.size(), monitor.scale_factor());
+        Self::fit(work.left, work.top, work.right, work.bottom, preferred)
     }
 
-    fn fit(left: i32, top: i32, right: i32, bottom: i32, dpi_scale: f64) -> Option<Self> {
+    fn preferred_scale(screen: PhysicalSize<u32>, dpi: f64) -> f64 {
+        // Use the full short edge so moving the taskbar doesn't change the preferred size.
+        // Work in logical pixels to avoid counting high-DPI scaling twice.
+        let short = f64::from(screen.width.min(screen.height));
+        let factor = (short / (1080.0 * dpi)).sqrt().clamp(1.0, 1.35);
+        // Both canvas dimensions are multiples of 40. Keep native DPI as the floor.
+        ((dpi * factor * 40.0).round() / 40.0).max(dpi)
+    }
+
+    fn fit(left: i32, top: i32, right: i32, bottom: i32, preferred: f64) -> Option<Self> {
         let width = i64::from(right) - i64::from(left);
         let height = i64::from(bottom) - i64::from(top);
-        if width <= 0 || height <= 0 || !dpi_scale.is_finite() || dpi_scale <= 0.0 {
+        if width <= 0 || height <= 0 || !preferred.is_finite() || preferred <= 0.0 {
             return None;
         }
-        let scale = dpi_scale
+        let scale = preferred
             .min(width as f64 / (f64::from(W) + 2.0 * OTHER_EDGE_MARGIN))
             .min(height as f64 / (f64::from(HT) + TOP_MARGIN + OTHER_EDGE_MARGIN)) as f32;
-        let physical_width = (f64::from(W) * f64::from(scale)).ceil() as u32;
-        let physical_height = (f64::from(HT) * f64::from(scale)).ceil() as u32;
+        let physical_width = (W as f32 * scale).ceil() as u32;
+        let physical_height = (HT as f32 * scale).ceil() as u32;
         let top_margin = (TOP_MARGIN * f64::from(scale)).round() as i64;
         Some(Self {
             scale,
@@ -136,6 +152,41 @@ impl IslandShape {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn automatic_scale_accounts_for_dpi_orientation_and_ultrawide() {
+        let scale = |w, h, dpi| DisplayLayout::preferred_scale(PhysicalSize::new(w, h), dpi);
+        assert_eq!(scale(1920, 1080, 1.0), 1.0);
+        assert_eq!(scale(2560, 1440, 1.0), 1.15);
+        assert_eq!(scale(3440, 1440, 1.0), 1.15);
+        assert_eq!(scale(1440, 2560, 1.0), 1.15);
+        assert_eq!(scale(3840, 2160, 2.0), 2.0);
+        assert_eq!(scale(7680, 4320, 1.0), 1.35);
+        let layout = DisplayLayout::fit(0, 0, 2560, 1392, scale(2560, 1440, 1.0)).unwrap();
+        assert_eq!(layout.size, PhysicalSize::new(552, 966));
+        assert_eq!(layout.position, PhysicalPosition::new(1004, 14));
+    }
+
+    #[test]
+    fn adaptive_layout_fits_taskbars_and_round_trips_pointer_coordinates() {
+        for (w, h) in [(800,600), (1366,768), (1920,1080), (2560,1440), (5120,1440),
+                       (3840,2160), (1080,1920), (7680,4320)] {
+            for dpi in [1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0] {
+                let preferred = DisplayLayout::preferred_scale(PhysicalSize::new(w, h), dpi);
+                for (x, y, right, bottom) in [(0,48,0,0), (80,0,0,0), (0,0,80,0), (0,0,0,48)] {
+                    let left = x - w as i32;
+                    let layout = DisplayLayout::fit(left, y, -right, h as i32 - bottom, preferred).unwrap();
+                    let p = layout.position;
+                    assert!((2 * p.x + layout.size.width as i32 - left + right).abs() <= 1);
+                    assert!(p.x >= left && p.x + layout.size.width as i32 <= -right);
+                    assert!(p.y >= y && p.y + layout.size.height as i32 <= h as i32 - bottom);
+                    let s = f64::from(layout.scale);
+                    let pt = layout.logical_position(PhysicalPosition::new(400.0*s, 810.0*s));
+                    assert!((pt.0-400.0).abs() < 1e-6 && (pt.1-810.0).abs() < 1e-6);
+                }
+            }
+        }
+    }
 
     #[test]
     fn monitor_layout_respects_work_area_and_preserves_aspect_ratio() {

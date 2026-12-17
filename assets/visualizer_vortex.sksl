@@ -24,14 +24,14 @@ float dust(float2 p) {
 float3 shade(float3 p, float3 axisNormal, float3 cameraRay, float4 state, float compression, float radius) {
     float band = state.x;
     float layer = state.y;
-    float3 local = p / radius;
+    float3 local = p * state.w;
     float3 normal = normalize(p + axisNormal * dot(axisNormal, p) * compression);
     float silhouette = 1.0 - abs(dot(normal, cameraRay));
     float edge = silhouette * silhouette;
     float rim = edge * edge * silhouette;
     float latitude = dot(local, axisNormal);
     float wave = sin(4.3 * local.x + 3.2 * local.y - 5.7 * local.z + frame.x + layer * 1.37);
-    float curl = latitude + (0.14 + 0.26 * band) * wave + 0.22 * sin(layer);
+    float curl = latitude + (0.14 + 0.26 * band) * wave + state.z;
     float ridge = exp2(-84.0 * curl * curl);
     float pores = dust(float2(local.x + 0.36 * local.z, local.y - 0.45 * local.z) * 20.0 + layer * float2(9.2, 4.7));
     float facing = 0.55 + 0.45 * clamp(dot(normal, float3(-0.57, -0.54, 0.60)), 0.0, 1.0);
@@ -79,7 +79,7 @@ half4 main(float2 p) {
         float4 state = audio[i];
         float3 front = shade(origin + nearT * ray, n, rayUnit, state, k, radius);
         float3 rear;
-        if (frame.w > 0.5 && extent >= 0.13) {
+        if (gpuDetail && extent >= 0.13) {
             rear = shade(origin + farT * ray, n, rayUnit, state, k, radius);
         } else {
             // In the raster renderer the back retains the front's grain,

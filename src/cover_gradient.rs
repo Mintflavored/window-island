@@ -224,6 +224,9 @@ impl MusicBackdrop {
             direct();
             return;
         }
+        // The soft Classic background is composited below full-resolution
+        // content and clipped to the capsule on the destination canvas.
+        let scale = if style == Some(super::MusicStyle::Classic) { scale * 0.5 } else { scale };
         let key = BackdropKey { bounds: (width, height), scale, radius, style, tint_scene, palette, intensity };
         if self.key != Some(key) {
             // Animated dimensions and palette are drawn directly until they settle.

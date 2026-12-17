@@ -161,8 +161,40 @@ impl Probe {
     }
 
     fn run(&mut self) {
+        if self.mode == "tucked" {
+            self.warm();
+            self.app.playback.track.as_mut().unwrap().playing = true;
+            self.app.music_mode = Some(MusicStyle::Classic);
+            self.app.tucked = true;
+            self.draw_frames(70);
+            assert_eq!(self.app.tuck.value, 1.0);
+            let start = Instant::now();
+            self.draw_frames(300);
+            println!("tucked_300_ms={:.3}", start.elapsed().as_secs_f64() * 1000.0);
+            sample("tucked", &self.app);
+            assert!(self.app.grip_presented);
+            let grip = self.app.window_region.take().unwrap();
+            self.draw_frames(1);
+            assert_eq!(self.app.window_region, Some(grip));
+            assert!(self.app.grip_presented);
+            drop(self.app.gpu.take());
+            self.draw_frames(1);
+            assert!(self.app.gpu.is_some() && self.app.grip_presented);
+            self.app.tucked = false;
+            self.draw_frames(70);
+            assert_eq!(self.app.tuck.value, 0.0);
+            assert!(self.app.window_region.unwrap().bottom > 30);
+            return;
+        }
         self.draw_frames(1);
         sample("first_frame", &self.app);
+        if self.mode == "limit" {
+            self.app
+                .gpu
+                .as_mut()
+                .expect("first frame initializes the GPU renderer")
+                .memory_probe_limit(8 * 1024 * 1024);
+        }
         self.warm();
         for index in 0..4 {
             self.app.expanded = false;
@@ -214,13 +246,6 @@ impl ApplicationHandler for Probe {
             .as_ref()
             .unwrap()
             .set_title("Window Island memory probe");
-        if self.mode == "limit" {
-            self.app
-                .gpu
-                .as_mut()
-                .unwrap()
-                .memory_probe_limit(8 * 1024 * 1024);
-        }
         sample("after_gpu_init", &self.app);
         self.run();
         event_loop.exit();
@@ -242,9 +267,9 @@ fn measure_memory_and_reopen() {
     let mode = std::env::var("WINDOW_ISLAND_MEMORY_PROBE").unwrap_or_else(|_| "control".into());
     assert!(matches!(
         mode.as_str(),
-        "control" | "gpu" | "all" | "raster" | "limit"
+        "control" | "gpu" | "all" | "raster" | "limit" | "tucked"
     ));
-    app.renderer = if mode == "raster" { RendererMode::Light } else { RendererMode::Gpu };
+    app.renderer = if matches!(mode.as_str(), "raster" | "tucked") { RendererMode::Light } else { RendererMode::Gpu };
     event_loop.run_app(&mut Probe { app, mode }).unwrap();
 }
 

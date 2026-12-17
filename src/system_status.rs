@@ -162,7 +162,10 @@ unsafe fn device_sessions(
         };
         let muted = volume.GetMute().map(|m| m.as_bool()).unwrap_or(false);
         let pid = control2.GetProcessId().unwrap_or(0);
-        let name = if pid == 0 {
+        let name = if active_only {
+            // Wheel adjustment resolves the foreground process once after the scan.
+            String::new()
+        } else if pid == 0 {
             "Системные звуки".to_owned()
         } else {
             process_name(pid).unwrap_or_else(|| format!("Приложение {}", pid))
@@ -178,12 +181,9 @@ unsafe fn device_sessions(
             volume,
         ));
     }
-    result.sort_by(|a, b| {
-        a.0.name
-            .to_lowercase()
-            .cmp(&b.0.name.to_lowercase())
-            .then_with(|| a.0.id.cmp(&b.0.id))
-    });
+    if !active_only {
+        result.sort_by_cached_key(|(session, _)| (session.name.to_lowercase(), session.id.clone()));
+    }
     Ok(result)
 }
 unsafe fn process_name(pid: u32) -> Option<String> {
@@ -380,6 +380,29 @@ fn publish_changed(
     }
     true
 }
+// Collapse only consecutive absolute writes to the same slider. Preserve
+// the first unrelated command and never absorb relative wheel deltas.
+fn next_command(rx: &Receiver<Command>, pending: &mut Option<Command>) -> Result<Command, RecvTimeoutError> {
+    let mut command = match pending.take() {
+        Some(command) => command,
+        None => rx.recv_timeout(Duration::from_millis(400))?,
+    };
+    for _ in 0..64 {
+        if !matches!(command, Command::SetVolume(..) | Command::SetBrightness(..) | Command::SetSession(..)) {
+            break;
+        }
+        let Ok(next) = rx.try_recv() else { break };
+        match (&command, &next) {
+            (Command::SetVolume(..), Command::SetVolume(..))
+            | (Command::SetBrightness(..), Command::SetBrightness(..)) => {}
+            (Command::SetSession(a, ..), Command::SetSession(b, ..)) if a == b => {}
+            _ => { *pending = Some(next); break; }
+        }
+        command = next;
+    }
+    Ok(command)
+}
+
 pub fn start(
     proxy: Option<winit::event_loop::EventLoopProxy<()>>,
 ) -> (Receiver<Status>, Sender<Command>) {
@@ -407,8 +430,9 @@ pub fn start(
             let _ = proxy.send_event(());
         }
         let mut watch_mixer = false;
+        let mut pending = None;
         loop {
-            let command = cmd_rx.recv_timeout(Duration::from_millis(400));
+            let command = next_command(&cmd_rx, &mut pending);
             let refresh_sessions = match &command {
                 Ok(Command::SetSession(..) | Command::ToggleSession(..)) => true,
                 Ok(Command::WatchMixer(visible)) => *visible,
@@ -524,6 +548,25 @@ pub fn start(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn slider_backlog_preserves_final_write_and_command_order() {
+        use Command::*;
+        let (tx, rx) = mpsc::channel();
+        for cmd in [SetVolume(1,1), SetVolume(20,2), ToggleMute, SetBrightness(10,3),
+            SetBrightness(40,4), SetSession("A".into(),10,5), SetSession("A".into(),30,6),
+            SetSession("B".into(),50,7)] {
+            tx.send(cmd).unwrap();
+        }
+        drop(tx);
+        let mut pending = None;
+        let mut read = || next_command(&rx, &mut pending);
+        assert!(matches!(read(), Ok(SetVolume(20,2))));
+        assert!(matches!(read(), Ok(ToggleMute)));
+        assert!(matches!(read(), Ok(SetBrightness(40,4))));
+        assert!(matches!(read(), Ok(SetSession(id,30,6)) if id == "A"));
+        assert!(matches!(read(), Ok(SetSession(id,50,7)) if id == "B"));
+        assert!(matches!(read(), Err(RecvTimeoutError::Disconnected)));
+    }
     #[test]
     fn application_volume_matches_only_the_foreground_process_tree() {
         let parents = HashMap::from([(2, 1), (3, 2), (10, 9), (20, 21), (21, 20)]);

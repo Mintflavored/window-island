@@ -351,6 +351,17 @@ impl Workloads {
         }
         self.completed_scenes += 1;
         self.reset();
+        if name == "combined_music_lyrics_files_downloads_notifications" && self.renderer == "gpu"
+            && std::env::var_os("WINDOW_ISLAND_GPU_WARM_NOTICES").is_some()
+        {
+            for _ in 0..60 {
+                self.app.last = Instant::now() - FRAME_STEP;
+                self.app.assistant_status_read = Some(Instant::now());
+                self.app.render();
+                if !self.app.moving { break; }
+            }
+            self.warm_gpu_panel();
+        }
         setup(&mut self.app);
         for _ in 0..24 {
             self.app.last = Instant::now() - FRAME_STEP;
@@ -371,11 +382,7 @@ impl Workloads {
         if name == "expand_collapse" && self.renderer == "gpu"
             && std::env::var_os("WINDOW_ISLAND_GPU_COLD_PANEL").is_none()
         {
-            let deadline = self.app.panel_warm_deadline().expect("compact GPU panel is eligible for warmup");
-            let start = Instant::now();
-            assert!(self.app.warm_gpu_panel_if_idle(start.max(deadline)));
-            assert!(self.app.panel_warm_deadline().is_none());
-            println!("gpu panel warmup: {:.2} ms", start.elapsed().as_secs_f64() * 1_000.0);
+            self.warm_gpu_panel();
         }
         let renderer = self.renderer;
         let count = self.count;
@@ -389,6 +396,18 @@ impl Workloads {
                 .and_then(|gpu| gpu.memory_probe_cache())
                 .map(|(bytes, _, _)| bytes)
         });
+    }
+
+    fn warm_gpu_panel(&mut self) {
+        let mut stages = Vec::new();
+        while let Some(deadline) = self.app.panel_warm_deadline() {
+            let start = Instant::now();
+            assert!(self.app.warm_gpu_panel_if_idle(start.max(deadline)));
+            stages.push(start.elapsed().as_secs_f64() * 1_000.0);
+            assert!(stages.len() <= 7, "GPU warmup must terminate");
+        }
+        assert!(!stages.is_empty(), "expected an idle GPU warmup");
+        println!("gpu panel warmup stages in ms: {stages:.2?}");
     }
 
     fn run(&mut self, event_loop: &ActiveEventLoop) {
@@ -1044,6 +1063,9 @@ fn measure_workers() {
     });
     worker("file_icons_and_shell_payload", 24, &mut |_| {
         shelf::benchmark_file_icons(&files[..4]);
+    });
+    worker("file_icons_repeated_and_shell_payload", 24, &mut |_| {
+        shelf::benchmark_cached_file_icons(&files[..4]);
     });
 
     let text = (0..75)

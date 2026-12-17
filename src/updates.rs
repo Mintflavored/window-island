@@ -3,6 +3,7 @@ use sha2::{Digest, Sha256};
 use std::{
     env, fs,
     io::{self, Read, Seek, Write},
+    os::windows::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     process::Command,
     sync::mpsc,
@@ -263,14 +264,41 @@ fn agent() -> ureq::Agent {
 }
 
 fn check_release() -> Result<Option<Release>, &'static str> {
-    let endpoint = format!("https://api.github.com/repos/{REPO}/releases/latest");
+    fetch_release("latest", env!("CARGO_PKG_VERSION"))
+}
+
+fn fetch_release(reference: &str, installed: &str) -> Result<Option<Release>, &'static str> {
+    let endpoint = format!("https://api.github.com/repos/{REPO}/releases/{reference}");
     let response = agent()
         .get(&endpoint)
         .set("User-Agent", "Window-Island-Updater")
         .set("Accept", "application/vnd.github+json")
+        .set("Cache-Control", "no-cache")
         .call()
         .map_err(|_| "Не удалось проверить обновления")?;
-    release_from_response(response, env!("CARGO_PKG_VERSION"))
+    release_from_response(response, installed)
+}
+
+fn match_staged_release(staged: &Release, published: Release) -> io::Result<Release> {
+    if published.version != staged.version
+        || published.size != staged.size
+        || published.sha256 != staged.sha256
+    {
+        return Err(io::Error::other(
+            "Staged update differs from the published release",
+        ));
+    }
+    Ok(published)
+}
+
+fn published_release(staged: &Release, installed: &str) -> io::Result<Release> {
+    if !newer(&staged.version, installed) {
+        return Err(io::Error::other("Target version is invalid or not newer"));
+    }
+    let published = fetch_release(&format!("tags/v{}", staged.version), installed)
+        .map_err(io::Error::other)?
+        .ok_or_else(|| io::Error::other("Published update installer is unavailable"))?;
+    match_staged_release(staged, published)
 }
 
 fn release_from_response(
@@ -495,8 +523,14 @@ fn read_plan(folder: &Path) -> io::Result<Plan> {
     serde_json::from_reader(file.take(160 * 1024)).map_err(io::Error::other)
 }
 
-fn verify_installer(file: &Path, release: &Release) -> io::Result<()> {
-    let mut input = fs::File::open(file)?;
+fn verify_installer(file: &Path, release: &Release) -> io::Result<fs::File> {
+    use windows::Win32::Storage::FileSystem::FILE_SHARE_READ;
+
+    // Prevent replacement or writes between verification and process startup.
+    let mut input = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ.0)
+        .open(file)?;
     if input.metadata()?.len() != release.size || !(1..=MAX_INSTALLER).contains(&release.size) {
         return Err(io::Error::other("Installer size mismatch"));
     }
@@ -505,7 +539,7 @@ fn verify_installer(file: &Path, release: &Release) -> io::Result<()> {
     if format!("{:x}", hash.finalize()) != release.sha256 {
         return Err(io::Error::other("Installer digest mismatch"));
     }
-    Ok(())
+    Ok(input)
 }
 
 pub(super) fn launch_helper(id: &str) -> io::Result<()> {
@@ -536,22 +570,22 @@ pub(super) fn apply_release(id: &str, parent_pid: u32) -> io::Result<()> {
         "--update-failed"
     };
     let _ = fs::remove_file(folder.join("setup.exe"));
-    Command::new(&plan.executable).arg(status).arg(id).spawn()?;
-    result
+    let restart = Command::new(&plan.executable).arg(status).arg(id).spawn();
+    result.and(restart.map(|_| ()))
 }
 
 fn install(folder: &Path, plan: &Plan) -> io::Result<()> {
-    if !newer(&plan.release.version, env!("CARGO_PKG_VERSION")) {
-        return Err(io::Error::other("Target version is not newer"));
-    }
+    let release = published_release(&plan.release, env!("CARGO_PKG_VERSION"))?;
     let installer = folder.join("setup.exe");
-    verify_installer(&installer, &plan.release)?;
+    let _verified_file = verify_installer(&installer, &release)?;
     let directory = plan
         .executable
         .parent()
         .ok_or_else(|| io::Error::other("Missing install folder"))?;
     let mut argument = std::ffi::OsString::from("/DIR=");
     argument.push(directory);
+    let mut setup_log = std::ffi::OsString::from("/LOG=");
+    setup_log.push(folder.join("setup.log"));
     let status = Command::new(installer)
         .args([
             "/VERYSILENT",
@@ -561,10 +595,12 @@ fn install(folder: &Path, plan: &Plan) -> io::Result<()> {
             "/SP-",
         ])
         .arg(argument)
+        .arg(setup_log)
         .status()?;
     if !status.success() {
         return Err(io::Error::other(format!("Setup failed: {status}")));
     }
+    let _ = fs::remove_file(folder.join("setup.log"));
     Ok(())
 }
 
@@ -687,10 +723,34 @@ mod tests {
             .expect("published installer");
         let id = prepare(release.clone(), |_| {}, || {}).expect("prepare official installer");
         let folder = stage(&id).unwrap();
-        let verified = verify_installer(&folder.join("setup.exe"), &release);
+        let verified = published_release(&release, "0.0.0")
+            .and_then(|published| verify_installer(&folder.join("setup.exe"), &published))
+            .is_ok();
         discard(&folder);
-        assert!(verified.is_ok());
+        assert!(verified);
         eprintln!("Verified {} ({} bytes)", release.asset_name(), release.size);
+    }
+
+    #[test]
+    fn requires_a_matching_published_installer_but_allows_edited_release_notes() {
+        let staged = parse_release(fixture(), "0.9.9").unwrap();
+        let mut published = staged.clone();
+        published.notes.push("Edited on GitHub".into());
+        assert_eq!(
+            match_staged_release(&staged, published.clone())
+                .unwrap()
+                .notes,
+            published.notes
+        );
+
+        let mut changed = published.clone();
+        changed.sha256 = "11".repeat(32);
+        assert!(match_staged_release(&staged, changed).is_err());
+        let mut changed = published.clone();
+        changed.size += 1;
+        assert!(match_staged_release(&staged, changed).is_err());
+        published.version = "0.11.0".into();
+        assert!(match_staged_release(&staged, published).is_err());
     }
 
     #[test]

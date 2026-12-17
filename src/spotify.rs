@@ -671,6 +671,9 @@ pub(super) fn track_matches_identity(identity: (&str, &str), title: &str, artist
     if !identity.0.trim().eq_ignore_ascii_case(title.trim()) {
         return false;
     }
+    if artists.iter().any(|name| !name.trim().is_empty() && identity.1.contains(name.trim())) {
+        return true;
+    }
     let displayed_artist = identity.1.to_lowercase();
     artists.iter().any(|artist| {
         !artist.trim().is_empty() && displayed_artist.contains(&artist.trim().to_lowercase())

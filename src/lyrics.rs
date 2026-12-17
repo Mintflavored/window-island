@@ -26,6 +26,13 @@ pub enum Source {
     Lrclib,
     Amll(String),
 }
+
+// Keep both providers for the newest song, including simultaneous retries.
+fn enqueue(queue: &mut std::collections::VecDeque<Request>, next: Request) {
+    queue.retain(|old| old.query == next.query
+        && std::mem::discriminant(&old.source) != std::mem::discriminant(&next.source));
+    queue.push_back(next);
+}
 pub struct ResultSet {
     pub request: Request,
     pub lines: Arc<[Line]>,
@@ -256,8 +263,14 @@ pub fn start(proxy: EventLoopProxy<()>) -> (Sender<Request>, Receiver<ResultSet>
         let client = ureq::AgentBuilder::new().build();
         let mut cache: VecDeque<(Request, Arc<[Line]>, bool)> = VecDeque::new();
         let mut blocked_until: [Option<Instant>; 2] = [None; 2];
-        while let Ok(mut request) = requests.recv() {
-            while let Ok(newer) = requests.try_recv() { request = newer; }
+        let mut queue = VecDeque::new();
+        loop {
+            if queue.is_empty() {
+                let Ok(first) = requests.recv() else { break };
+                enqueue(&mut queue, first);
+            }
+            while let Ok(newer) = requests.try_recv() { enqueue(&mut queue, newer); }
+            let Some(request) = queue.pop_front() else { continue };
             let now = Instant::now();
             let index = usize::from(matches!(request.source, Source::Amll(_)));
             let lookup = if let Some((_, lines, instrumental)) = cache.iter().find(|(cached, _, _)| cached == &request) {
@@ -309,6 +322,23 @@ pub fn set_enabled(enabled: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn retries_keep_both_providers_but_drop_previous_track_and_stale_ids() {
+        let request = |title: &str, source| Request {
+            query: Query { title: title.into(), artist: String::new(), album: String::new(), duration: 90 },
+            source,
+        };
+        let mut queue = std::collections::VecDeque::new();
+        enqueue(&mut queue, request("A", Source::Lrclib));
+        enqueue(&mut queue, request("A", Source::Amll("old".into())));
+        enqueue(&mut queue, request("A", Source::Amll("new".into())));
+        assert_eq!(queue.len(), 2);
+        assert!(queue[0].source == Source::Lrclib);
+        assert!(queue[1].source == Source::Amll("new".into()));
+        enqueue(&mut queue, request("B", Source::Lrclib));
+        assert_eq!(queue.len(), 1);
+        assert_eq!(queue[0].query.title, "B");
+    }
     #[test]
     fn instrumental_notes_hide_until_next_lyric() {
         let lines = parse_lrc("[00:01.00]first\n[00:02.00]♪ ♫ 🎶️\n[00:03.00]next ♪");
