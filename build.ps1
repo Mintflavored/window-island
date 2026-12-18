@@ -1,13 +1,15 @@
 [CmdletBinding()]
-param([switch]$ForInstaller)
+param([switch]$ForInstaller, [switch]$FpsCapture)
 
 $ErrorActionPreference = 'Stop'
 
 $project = $PSScriptRoot
+$ForInstaller = $ForInstaller -or $FpsCapture
+$binary = if ($FpsCapture) { 'window-island-dxgi-fps' } else { 'window-island' }
 $env:CARGO_TARGET_DIR = Join-Path $env:TEMP $(if ($ForInstaller) { 'window-island-public-cargo' } else { 'window-island-cargo' })
 $installDir = Join-Path $env:LOCALAPPDATA 'WindowIsland'
 $destination = Join-Path $installDir 'window-island.exe'
-$built = Join-Path $env:CARGO_TARGET_DIR 'release\window-island.exe'
+$built = Join-Path $env:CARGO_TARGET_DIR "release\$binary.exe"
 
 $previousRustFlags = $env:CARGO_ENCODED_RUSTFLAGS
 Push-Location $project
@@ -26,7 +28,7 @@ try {
         cargo clean -p skia-bindings --release
         if ($LASTEXITCODE -ne 0) { throw 'Не удалось очистить повреждённый кеш Skia' }
     }
-    cargo build --release --locked --bin window-island
+    cargo build --release --locked --bin $binary
     if ($LASTEXITCODE -ne 0) { throw "Cargo завершился с кодом $LASTEXITCODE" }
 
     if ($ForInstaller) {

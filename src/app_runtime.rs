@@ -313,24 +313,14 @@ impl ApplicationHandler for App {
                     Key::Named(NamedKey::Backspace) => {
                         self.codex_input.pop();
                     }
-                    Key::Character(text) if text.chars().all(|ch| !ch.is_control()) => {
-                        let candidate = format!("{}{}", self.codex_input, text);
-                        let mut font = self.font.clone();
-                        font.set_size(12.0);
-                        let fits = self
-                            .codex_question
-                            .as_ref()
-                            .and_then(|q| codex_reply_layout(&self.font, q))
-                            .and_then(|l| l.input)
-                            .is_some_and(|input| {
-                                wrap_reply_input(&font, &candidate, input.width() - 20.0, 3)
-                                    .is_some()
-                            });
-                        if fits && candidate.chars().count() <= 1000 {
-                            self.codex_input = candidate;
+                    Key::Named(NamedKey::Space) => self.append_codex_text(" "),
+                    _ => {
+                        if let Some(text) = event.text.as_deref().or_else(|| {
+                            if let Key::Character(text) = &event.logical_key { Some(text.as_str()) } else { None }
+                        }) {
+                            self.append_codex_text(text);
                         }
                     }
-                    _ => {}
                 }
                 self.kick();
             }

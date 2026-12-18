@@ -40,6 +40,7 @@ mod spotify;
 mod system_status;
 mod performance;
 mod fps_service;
+mod dxgi_fps;
 mod text_fallback;
 mod timers;
 
@@ -3891,6 +3892,22 @@ impl App {
             self.codex_editing = false;
         }
     }
+    fn append_codex_text(&mut self, text: &str) {
+        if text.is_empty() || text.chars().any(char::is_control) {
+            return;
+        }
+        let Some(input) = self.codex_question.as_ref()
+            .and_then(|question| codex_reply_layout(&self.font, question))
+            .and_then(|layout| layout.input) else { return };
+        let candidate = format!("{}{text}", self.codex_input);
+        let mut font = self.font.clone();
+        font.set_size(12.0);
+        if candidate.encode_utf16().count() <= 1000
+            && wrap_reply_input(&font, &candidate, input.width() - 22.0, 3).is_some()
+        {
+            self.codex_input = candidate;
+        }
+    }
     fn assistant_state(&self, claude: bool) -> Option<assistant_status::State> {
         use assistant_status::State;
         let pending = if claude {
@@ -4304,7 +4321,7 @@ impl App {
         }
         match shortcut {
             Shortcut::Performance => {
-                self.performance.service_installed = fps_service::installed();
+                self.performance.service_setup_available = fps_service::setup_available();
                 self.performance.windows = list_windows(self.hwnd);
                 self.page = self.performance.window.and_then(|selected| {
                     self.performance.windows.iter().position(|&window| window == selected)

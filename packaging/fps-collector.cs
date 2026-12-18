@@ -214,6 +214,10 @@ internal sealed class FpsCollector : ServiceBase
         private readonly Dictionary<string, Timing> chains = new Dictionary<string, Timing>();
         private readonly Process engine;
         private readonly string session;
+        private readonly bool native;
+        private readonly IntPtr job;
+        private Target fallback;
+        private bool fallbackTried;
         private readonly Stopwatch window = Stopwatch.StartNew();
         private readonly Stopwatch requested = Stopwatch.StartNew();
         private int pidColumn = -1, chainColumn = -1, frameColumn = -1;
@@ -223,25 +227,28 @@ internal sealed class FpsCollector : ServiceBase
         private volatile bool accessDenied;
         private static string EnginePath { get { return Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "PresentMon-2.3.1-x64.exe"); } }
 
-        private Target(Process process, string traceSession, uint processId)
-        { engine = process; session = traceSession; pid = processId; }
+        private Target(Process process, string traceSession, uint processId, bool native, IntPtr job)
+        { engine = process; session = traceSession; pid = processId; this.native = native; this.job = job; }
 
-        internal static Target Start(uint pid, IntPtr job)
+        internal static Target Start(uint pid, IntPtr job, bool native = false)
         {
             string session = "WindowIslandFps-" + Guid.NewGuid().ToString("N");
-            string args = "--process_id " + pid.ToString(CultureInfo.InvariantCulture) + " --session_name " + session
+            string processId = pid.ToString(CultureInfo.InvariantCulture);
+            string program = native ? Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "window-island-dxgi-fps.exe") : EnginePath;
+            string args = native ? processId : "--process_id " + processId + " --session_name " + session
                 + " --terminate_on_proc_exit --exclude_dropped --no_console_stats --output_stdout --no_track_input --no_track_gpu";
             Process process = null;
             try
             {
-                process = Process.Start(new ProcessStartInfo(EnginePath, args) {
+                process = Process.Start(new ProcessStartInfo(program, args) {
                     WorkingDirectory = AppDomain.CurrentDomain.BaseDirectory,
                     UseShellExecute = false, CreateNoWindow = true,
-                    RedirectStandardOutput = true, RedirectStandardError = true
+                    RedirectStandardOutput = true, RedirectStandardError = true,
+                    RedirectStandardInput = native
                 });
                 if (!Native.AssignProcessToJobObject(job, process.Handle))
                     throw new System.ComponentModel.Win32Exception();
-                var target = new Target(process, session, pid);
+                var target = new Target(process, session, pid, native, job);
                 process.OutputDataReceived += target.OnLine;
                 process.ErrorDataReceived += (sender, data) => {
                     if (data.Data != null && data.Data.IndexOf("access denied", StringComparison.OrdinalIgnoreCase) >= 0)
@@ -249,6 +256,11 @@ internal sealed class FpsCollector : ServiceBase
                 };
                 process.BeginOutputReadLine();
                 process.BeginErrorReadLine();
+                if (native)
+                {
+                    process.StandardInput.BaseStream.WriteByte(1);
+                    process.StandardInput.BaseStream.Flush();
+                }
                 return target;
             }
             catch (Exception error)
@@ -274,6 +286,7 @@ internal sealed class FpsCollector : ServiceBase
                 chainColumn = FromEnd(columns, "SwapChainAddress");
                 frameColumn = FromEnd(columns, "MsBetweenDisplayChange");
                 if (frameColumn < 0) frameColumn = FromEnd(columns, "DisplayedTime");
+                if (frameColumn < 0) frameColumn = FromEnd(columns, "MsBetweenPresents");
                 return;
             }
             if (pidColumn < 0 || chainColumn < 0 || frameColumn < 0 || columns.Length <= pidColumn
@@ -312,13 +325,32 @@ internal sealed class FpsCollector : ServiceBase
             {
                 // Retry a failed capture even if the user keeps the same window selected.
                 return requested.ElapsedMilliseconds >= 4000
-                    || (window.ElapsedMilliseconds >= 4000 && !accessDenied && engine.HasExited);
+                    || (window.ElapsedMilliseconds >= 5000 && !accessDenied && engine.HasExited
+                        && (fallback == null || fallback.engine.HasExited));
             }
         }
 
         internal double Read()
         {
             requested.Restart();
+            double value = ReadCapture();
+            if (value >= 0 || native) return value;
+            if (!fallbackTried && window.ElapsedMilliseconds >= 2000)
+            {
+                fallbackTried = true;
+                fallback = Start(pid, job, true);
+            }
+            if (fallback != null)
+            {
+                double direct = fallback.ReadCapture();
+                if (direct >= 0) return direct;
+                if (!fallback.engine.HasExited) return -1;
+            }
+            return value;
+        }
+
+        private double ReadCapture()
+        {
             if (engine.HasExited) return accessDenied ? -4 : -2;
             lock (sync)
             {
@@ -338,10 +370,17 @@ internal sealed class FpsCollector : ServiceBase
 
         public void Dispose()
         {
+            if (fallback != null) fallback.Dispose();
             try
             {
                 if (!engine.HasExited)
                 {
+                    if (native)
+                    {
+                        engine.StandardInput.Close();
+                        if (!engine.WaitForExit(1500)) engine.Kill();
+                        return;
+                    }
                     engine.Kill();
                     engine.WaitForExit(700);
                     using (var cleanup = Process.Start(new ProcessStartInfo(EnginePath,
@@ -355,6 +394,7 @@ internal sealed class FpsCollector : ServiceBase
             }
             catch (InvalidOperationException) { }
             catch (System.ComponentModel.Win32Exception) { }
+            catch (IOException) { }
             finally { engine.Dispose(); }
         }
     }

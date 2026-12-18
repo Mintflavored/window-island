@@ -20,6 +20,7 @@ use windows::{
 
 const PIPE: &str = r"\\.\pipe\WindowIsland.Fps.v1";
 const SERVICE_KEY: &str = r"SYSTEM\CurrentControlSet\Services\WindowIslandFps";
+const SERVICE_UNINSTALL: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\WindowIsland.FpsCollector_is1";
 
 #[link(name = "kernel32")]
 extern "system" {
@@ -29,6 +30,14 @@ extern "system" {
 
 pub(super) fn installed() -> bool {
     winreg::RegKey::predef(winreg::enums::HKEY_LOCAL_MACHINE).open_subkey(SERVICE_KEY).is_ok()
+}
+
+pub(super) fn setup_available() -> bool {
+    option_env!("WINDOW_ISLAND_FPS_SETUP_SHA256").is_some()
+        && (!installed() || !winreg::RegKey::predef(winreg::enums::HKEY_LOCAL_MACHINE)
+            .open_subkey_with_flags(SERVICE_UNINSTALL, winreg::enums::KEY_READ | winreg::enums::KEY_WOW64_64KEY)
+            .and_then(|key| key.get_value::<String, _>("DisplayVersion"))
+            .is_ok_and(|version| version == "1.1.0"))
 }
 
 pub(super) fn fps(pid: u32) -> io::Result<Option<f64>> {
@@ -114,8 +123,71 @@ pub(super) fn install() -> io::Result<()> {
 }
 
 #[test]
-#[ignore = "requires the installed Window Island FPS service"]
-fn fps_service_answers_current_session() {
-    assert!(installed());
-    fps(std::process::id()).expect("query Window Island FPS from a regular process");
+#[ignore = "requires permission to trace DXGI and opens a visible Direct3D test window"]
+fn fps_measures_presenting_window() {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use winit::{
+        application::ApplicationHandler, dpi::PhysicalSize, event::WindowEvent,
+        event_loop::{ActiveEventLoop, ControlFlow, EventLoop},
+        platform::windows::{EventLoopBuilderExtWindows, WindowAttributesExtWindows},
+        window::{Window, WindowAttributes, WindowId},
+    };
+
+    #[derive(Default)]
+    struct Probe {
+        window: Option<Window>,
+        gpu: Option<super::gpu_renderer::D3dGpu>,
+        capture: Option<super::dxgi_fps::Capture>,
+        started: Option<Instant>,
+        measured: Option<f64>,
+        keep_open: bool,
+    }
+
+    impl ApplicationHandler for Probe {
+        fn resumed(&mut self, el: &ActiveEventLoop) {
+            let attrs = WindowAttributes::default().with_title("Window Island · FPS test")
+                .with_inner_size(PhysicalSize::new(220, 100))
+                .with_no_redirection_bitmap(true);
+            let window = el.create_window(attrs).unwrap();
+            let RawWindowHandle::Win32(handle) = window.window_handle().unwrap().as_raw() else {
+                panic!("expected a Win32 window");
+            };
+            self.gpu = Some(super::gpu_renderer::D3dGpu::new(handle.hwnd.get() as _, 220, 100).unwrap());
+            self.window = Some(window);
+            self.started = Some(Instant::now());
+            self.capture = Some(super::dxgi_fps::Capture::start(std::process::id()).unwrap());
+        }
+
+        fn window_event(&mut self, el: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
+            if event == WindowEvent::CloseRequested {
+                el.exit();
+            }
+        }
+
+        fn about_to_wait(&mut self, el: &ActiveEventLoop) {
+            let Some(started) = self.started else { return };
+            let elapsed = started.elapsed();
+            let gpu = self.gpu.as_mut().unwrap();
+            let gray = 30 + (elapsed.as_millis() / 16 % 24) as u8 * 4;
+            gpu.canvas().clear(skia_safe::Color::from_rgb(gray, gray, gray));
+            gpu.present().unwrap();
+            if self.measured.is_none() && elapsed >= Duration::from_secs(2) {
+                self.measured = self.capture.as_ref().and_then(super::dxgi_fps::Capture::sample);
+            }
+            if (self.measured.is_some() && !self.keep_open) || elapsed >= Duration::from_secs(8) {
+                el.exit();
+            } else {
+                el.set_control_flow(ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(16)));
+            }
+        }
+    }
+
+    let mut probe = Probe {
+        keep_open: std::env::var_os("WINDOW_ISLAND_FPS_KEEP_FIXTURE").is_some(),
+        ..Default::default()
+    };
+    EventLoop::builder().with_any_thread(true).build().unwrap().run_app(&mut probe).unwrap();
+    let measured = probe.measured.expect("the visible Direct3D window should produce FPS");
+    assert!((10.0..=140.0).contains(&measured), "unexpected FPS: {measured:.1}");
+    eprintln!("Measured {measured:.1} FPS from live Direct3D presentations");
 }

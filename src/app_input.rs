@@ -542,19 +542,20 @@ impl App {
                         if contains(toggle, self.cursor) {
                             self.performance.enabled = !self.performance.enabled;
                         } else if contains(performance::service_button(), self.cursor)
-                            && !self.performance.service_installed
+                            && self.performance.service_setup_available
                         {
                             self.performance.setup_service(self.search_proxy.clone());
                         } else if contains(previous, self.cursor) {
                             self.page = self.page.saturating_sub(1);
                         } else if contains(next, self.cursor) {
-                            self.page = (self.page + 1).min(self.performance.windows.len().div_ceil(page_size).saturating_sub(1));
+                            self.page = (self.page + 1).min(self.performance.pages() - 1);
                         } else if let Some(window) = self.performance.windows.iter().copied()
                             .skip(self.page * page_size).take(page_size).enumerate()
                             .find_map(|(index, window)| contains(performance::window_row(index), self.cursor).then_some(window))
                         {
                             if valid_target(window, self.hwnd) {
                                 self.performance.select(window);
+                                self.performance.enabled = true;
                             } else {
                                 self.performance.windows = list_windows(self.hwnd);
                                 self.page = 0;

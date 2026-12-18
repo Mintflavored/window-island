@@ -68,9 +68,13 @@ Filename: "{app}\window-island.exe"; Description: "{cm:LaunchProgram,Window Isla
 
 [Code]
 function OfferFpsService(): Boolean;
+var
+  Version: String;
 begin
   Result := not WizardSilent and
-    not RegKeyExists(HKLM64, 'SYSTEM\CurrentControlSet\Services\WindowIslandFps');
+    (not RegKeyExists(HKLM64, 'SYSTEM\CurrentControlSet\Services\WindowIslandFps') or
+     not RegQueryStringValue(HKLM64, 'Software\Microsoft\Windows\CurrentVersion\Uninstall\WindowIsland.FpsCollector_is1', 'DisplayVersion', Version) or
+     (Version <> '1.1.0'));
 end;
 
 procedure ConfigureFpsService();

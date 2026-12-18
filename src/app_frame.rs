@@ -219,13 +219,12 @@ impl App {
         {
             self.watching_mixer = watch_mixer;
         }
-        let pages = if self.quick_view == Some(quick_access::Shortcut::Notifications) {
-            self.notification_items
-                .len()
-                .div_ceil(NOTIFICATION_PAGE_SIZE)
-                .max(1)
-        } else {
-            panel.pages()
+        let pages = match self.quick_view {
+            Some(quick_access::Shortcut::Performance) => self.performance.pages(),
+            Some(quick_access::Shortcut::Notifications) => {
+                self.notification_items.len().div_ceil(NOTIFICATION_PAGE_SIZE).max(1)
+            }
+            _ => panel.pages(),
         };
         self.page = self.page.min(pages - 1);
         self.output_page = self

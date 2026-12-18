@@ -569,7 +569,11 @@ impl App {
                     let (toggle, previous, next) = performance::controls();
                     let state = &self.performance;
                     let size = performance::WINDOWS_PER_PAGE;
-                    let pages = state.windows.len().div_ceil(size);
+                    let pages = state.pages();
+                    if pages > 1 {
+                        let page = format!("{}/{}", self.page + 1, pages);
+                        draw_label(canvas, &label, &page, LEFT, PANEL_TOP + 21.0, text_secondary);
+                    }
                     keycap(canvas, toggle, if state.enabled { Icon::Check } else { Icon::Plus },
                         alpha, self.hover_regions.hit(toggle), &mut self.buttons);
                     for (rect, icon, enabled) in [(previous, Icon::Previous, self.page > 0),
@@ -591,22 +595,26 @@ impl App {
                         canvas.restore();
                     }
                     let sample = state.monitor.as_ref().map(|monitor| monitor.sample).unwrap_or_default();
-                    let needs_service = !state.service_installed;
+                    let needs_service = state.service_setup_available;
                     let hint = if state.service_setup_failed {
-                        "Установка PresentMon не завершилась"
+                        "Не удалось настроить FPS".into()
                     } else if state.windows.is_empty() {
-                        "Нет доступных окон"
+                        "Нет доступных окон".into()
                     } else if let Some(error) = sample.fps_error {
-                        if needs_service { "Нужна служба Window Island FPS" } else { error }
+                        error.into()
                     } else if state.window.is_none() {
-                        "Выбери окно для FPS"
-                    } else if state.enabled && sample.fps.is_none() {
-                        "Ожидание кадров"
+                        "Выбери окно для FPS".into()
+                    } else if !state.enabled {
+                        "Нажми + для замера".into()
+                    } else if state.monitor.as_ref().is_some_and(|monitor| !monitor.has_target()) {
+                        "Выбранное окно закрыто".into()
+                    } else if let Some(fps) = sample.fps {
+                        format!("{fps:.0} FPS")
                     } else {
-                        ""
+                        "Ожидание кадров".into()
                     };
                     let hint_width = if needs_service { performance::service_button().left - LEFT - 8.0 } else { RIGHT - LEFT };
-                    let hint = fit_label(&label, hint, hint_width);
+                    let hint = fit_label(&label, &hint, hint_width);
                     draw_label(canvas, &label, &hint, LEFT, PANEL_TOP + 140.0, text_secondary);
                     if needs_service {
                         let button = performance::service_button();
@@ -806,39 +814,56 @@ impl App {
                                     canvas.restore();
                                 }
                                 if let Some(input) = layout.input {
+                                    let focused = self.codex_editing && !self.codex_reply_busy;
+                                    let hovered = !self.codex_reply_busy && self.hover_regions.hit(input);
                                     begin_list_row(
                                         canvas,
                                         input,
                                         alpha,
-                                        !self.codex_reply_busy && self.hover_regions.hit(input),
-                                        self.codex_editing,
+                                        hovered,
+                                        focused,
                                         &mut self.buttons,
                                     );
+                                    let edge = if focused { 187 } else if hovered { 105 } else { 77 };
+                                    rounded(canvas, input, 10.0, Color::from_argb(alpha, edge, edge + 4, edge + 9));
+                                    let mut inner = input;
+                                    inner.inset((1.0, 1.0));
+                                    let fill = if focused { 29 } else { 20 };
+                                    rounded(canvas, inner, 9.0, Color::from_argb(alpha, fill, fill + 2, fill + 5));
+                                    let x = input.left + 10.0;
+                                    let y = input.top + 17.0;
+                                    let mut caret = (x, y);
                                     if self.codex_input.is_empty() {
                                         draw_label(
                                             canvas,
                                             &label,
                                             "Свой ответ",
-                                            input.left + 10.0,
-                                            input.top + 21.0,
+                                            x + if focused { 5.0 } else { 0.0 },
+                                            y,
                                             text_secondary,
                                         );
                                     } else if let Some(lines) = wrap_reply_input(
                                         &label,
                                         &self.codex_input,
-                                        input.width() - 20.0,
+                                        input.width() - 22.0,
                                         3,
                                     ) {
                                         for (index, line) in lines.iter().enumerate() {
+                                            let baseline = y + index as f32 * 16.0;
                                             draw_label(
                                                 canvas,
                                                 &label,
                                                 line,
-                                                input.left + 10.0,
-                                                input.top + 17.0 + index as f32 * 16.0,
+                                                x,
+                                                baseline,
                                                 Color::from_argb(alpha, 235, 238, 245),
                                             );
+                                            caret = (x + text_fallback::width(&label, line), baseline);
                                         }
+                                    }
+                                    if focused {
+                                        rounded(canvas, Rect::from_xywh(caret.0 + 1.0, caret.1 - 11.0, 1.5, 14.0),
+                                            0.75, Color::from_argb(alpha, 235, 238, 245));
                                     }
                                     canvas.restore();
                                 }

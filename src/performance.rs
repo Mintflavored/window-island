@@ -63,10 +63,14 @@ pub(super) struct Overlay {
     pub regions: Option<[super::WindowRegion; 4]>,
     service_setup: Option<Receiver<bool>>,
     pub service_setup_failed: bool,
-    pub service_installed: bool,
+    pub service_setup_available: bool,
 }
 
 impl Overlay {
+    pub fn pages(&self) -> usize {
+        self.windows.len().div_ceil(WINDOWS_PER_PAGE).max(1)
+    }
+
     pub fn service_setup_running(&self) -> bool {
         self.service_setup.is_some()
     }
@@ -129,7 +133,7 @@ impl Overlay {
             self.service_setup = None;
             self.service_setup_failed = !result;
             if result {
-                self.service_installed = super::fps_service::installed();
+                self.service_setup_available = super::fps_service::setup_available();
                 self.monitor = None;
             }
         }
@@ -233,6 +237,10 @@ pub(super) struct Monitor {
 }
 
 impl Monitor {
+    pub fn has_target(&self) -> bool {
+        self.pid.is_some()
+    }
+
     fn start(proxy: winit::event_loop::EventLoopProxy<()>, pid: Option<u32>) -> Self {
         let (stop, cancelled) = mpsc::channel();
         let (publish, samples) = mpsc::sync_channel(1);
@@ -240,16 +248,31 @@ impl Monitor {
             let mut cpu: Option<CpuTimes> = None;
             let mut gpu = GpuCounter::open();
             let service = pid.filter(|_| super::fps_service::installed());
-            let mut capture = pid.filter(|_| service.is_none()).map(PresentCapture::start);
+            let native = pid.and_then(|pid| super::dxgi_fps::Capture::start(pid).ok());
+            let mut waiting = 0u8;
+            let mut last_direct = None;
+            let mut capture = None;
             loop {
                 let next_cpu = cpu_times();
-                let (fps, fps_error) = if let Some(pid) = service {
+                let direct = native.as_ref().and_then(super::dxgi_fps::Capture::sample);
+                if let Some(value) = direct {
+                    last_direct = Some(value);
+                    waiting = 0;
+                } else {
+                    waiting = waiting.saturating_add(1);
+                }
+                let (fps, fps_error) = if native.is_some() && waiting <= 2 {
+                    capture = None;
+                    (last_direct, None)
+                } else if let Some(pid) = service {
                     match super::fps_service::fps(pid) {
                         Ok(fps) => (fps, None),
                         Err(_) => (None, Some("Служба FPS недоступна")),
                     }
                 } else {
-                    capture.as_mut().map_or((None, None), PresentCapture::sample)
+                    pid.map_or((None, None), |pid| {
+                        capture.get_or_insert_with(|| PresentCapture::start(pid)).sample()
+                    })
                 };
                 let sample = Sample {
                     cpu: cpu.zip(next_cpu).and_then(|(previous, current)| previous.utilization(current)),
@@ -298,7 +321,7 @@ impl PresentCapture {
         let session = format!("WindowIsland-FPS-{}-{}", std::process::id(), NEXT_SESSION.fetch_add(1, Ordering::Relaxed));
         let mut capture = Self { child: None, _job: None, tool, session, frames: Default::default(), error: None };
         if !capture.tool.is_file() {
-            capture.error = Some("Нужен PresentMon");
+            capture.error = Some("Служба FPS недоступна");
             return capture;
         }
         let Ok(job) = super::airplay::kill_on_close_job() else {

@@ -1,7 +1,7 @@
 [Setup]
 AppId=WindowIsland.FpsCollector
 AppName=Window Island FPS
-AppVersion=1.0.0
+AppVersion=1.1.0
 AppPublisher=Mintflavored
 DefaultDirName={commonpf64}\Window Island FPS
 DisableDirPage=yes
@@ -16,6 +16,7 @@ UninstallDisplayIcon={app}\WindowIsland-FPS.exe
 
 [Files]
 Source: "{#Collector}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#NativeCapture}"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#PresentMonExecutable}"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#PresentMonLicense}"; DestDir: "{app}"; DestName: "PresentMon-LICENSE.txt"; Flags: ignoreversion
 
